@@ -3596,18 +3596,73 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
   // One row, drawn the same at either level — depth only shifts it right and
   // shrinks the marker, so a sub-task is visibly subordinate without becoming
   // a different kind of thing. Everything on it is editable in place.
+  /* ─── EDITING A TASK, WITH A NAME AGAINST IT ─────────────────────────────
+     The two inline controls already let anyone reassign a task and move its
+     date, and that is right: work gets handed over and dates slip, and
+     making people ask an admin would only mean the board stops matching
+     reality. What was missing is the other half — a task could move off
+     your name, or its date shift a week, and nothing said who did it. "I
+     never agreed to that" had no answer.
+
+     So every change is recorded, and the title becomes editable too, which
+     is the one thing the inline controls could not do.
+
+     Open to everyone, as asked. The log is not a permission check; it is
+     what makes an open permission safe to give. */
+  const [editTitle, setEditTitle] = useState(null);   // {id, text} while retyping
+  const [showEdits, setShowEdits] = useState(null);  // task id whose log is open
+  const logEdit = (task, field, from, to) => ({
+    at: nowTS(), by: me.id, field,
+    from: String(from == null ? "" : from), to: String(to == null ? "" : to),
+  });
+  const applyEdit = (task, patch, label, fromVal, toVal) => {
+    if (String(fromVal ?? "") === String(toVal ?? "")) return;   // nothing moved
+    saveTasks(tasks.map((x) => (x.id !== task.id ? x : {
+      ...x, ...patch,
+      edits: [...(Array.isArray(x.edits) ? x.edits : []), logEdit(x, label, fromVal, toVal)].slice(-40),
+    })));
+  };
+  const nameOf = (id) => (users.find((u) => u.id === id) || {}).name || "nobody";
+
   const taskRow = (t, depth) => {
     const who = users.find((u) => u.id === t.assignee);
     const late = t.due && t.due < todayStr();
+    const edits = Array.isArray(t.edits) ? t.edits : [];
     return (
       <div key={t.id} className={cls("group flex items-center gap-2", depth ? "pl-6" : "")}>
         {depth
           ? <span className="text-slate-300 text-[11px] flex-none leading-none">↳</span>
           : <span className={cls("w-1.5 h-1.5 rounded-full flex-none", late ? "bg-red-500" : t.status === "doing" ? "bg-blue-500" : "bg-slate-300")} />}
-        <span className={cls("leading-snug mr-auto", depth ? "text-[12px] text-slate-600" : "text-[12.5px] text-slate-700")}>{t.title}
-          {t.source === "stage" && <span className="ml-1.5 text-[9.5px] uppercase text-blue-500">stage</span>}
-          {t.source === "scrum" && <span className="ml-1.5 text-[9.5px] uppercase text-purple-500">scrum</span>}
-        </span>
+        {/* The title, editable in place. It was the one field the inline
+            controls could not reach, so a task typed wrong — or written by
+            the AI with the wrong client in it — could only be deleted and
+            retyped, losing everything already logged against it. */}
+        {editTitle && editTitle.id === t.id ? (
+          <input autoFocus value={editTitle.text}
+            onChange={(e) => setEditTitle({ id: t.id, text: e.target.value })}
+            onBlur={() => { applyEdit(t, { title: editTitle.text.trim() || t.title }, "title", t.title, editTitle.text.trim()); setEditTitle(null); }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+              if (e.key === "Escape") setEditTitle(null);
+            }}
+            className="text-[12.5px] flex-1 min-w-0 mr-auto border-b border-blue-400 focus:outline-none bg-transparent py-0.5" />
+        ) : (
+          <span className={cls("leading-snug mr-auto", depth ? "text-[12px] text-slate-600" : "text-[12.5px] text-slate-700")}>{t.title}
+            {t.source === "stage" && <span className="ml-1.5 text-[9.5px] uppercase text-blue-500">stage</span>}
+            {t.source === "scrum" && <span className="ml-1.5 text-[9.5px] uppercase text-purple-500">scrum</span>}
+            {edits.length > 0 && (
+              <button onClick={() => setShowEdits(showEdits === t.id ? null : t.id)}
+                title={edits.length + " change" + (edits.length === 1 ? "" : "s") + " — see who and when"}
+                className="ml-1.5 text-[9.5px] uppercase text-slate-400 hover:text-blue-600">edited</button>
+            )}
+          </span>
+        )}
+        {/* Anyone may edit. The log is not a permission check — it is what
+            makes an open permission safe to give. */}
+        <button onClick={() => setEditTitle({ id: t.id, text: t.title })}
+          title="Edit the wording of this task" className="text-slate-300 hover:text-blue-600 flex-none">
+          <Pencil size={11} />
+        </button>
         {/* only a top-level task can take sub-tasks — two levels, not a tree */}
         {!depth && (
           <button onClick={() => { setSubFor(subFor === t.id ? null : t.id); setSubTitle(""); }}
@@ -3618,7 +3673,7 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
         {/* who is doing it — several people work one project, so this is a
             picker, not a label */}
         <select value={t.assignee || ""} title={"Assigned to " + (who ? who.name : "nobody")}
-          onChange={(e) => saveTasks(tasks.map((x) => (x.id === t.id ? { ...x, assignee: e.target.value } : x)))}
+          onChange={(e) => applyEdit(t, { assignee: e.target.value }, "assignee", nameOf(t.assignee), nameOf(e.target.value))}
           className={cls("text-[10px] border border-transparent hover:border-slate-300 focus:border-blue-400 rounded px-0.5 py-0 bg-transparent flex-none max-w-[7rem] cursor-pointer truncate",
             who ? "text-slate-500" : "text-amber-600")}>
           {!who && <option value="">unassigned</option>}
@@ -3628,9 +3683,29 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
         </select>
         {late && <span className="text-[10px] font-mono font-semibold text-red-600 flex-none">overdue</span>}
         <input type="date" value={t.due || ""} title="Edit the due date"
-          onChange={(e) => saveTasks(tasks.map((x) => (x.id === t.id ? { ...x, due: e.target.value } : x)))}
+          onChange={(e) => applyEdit(t, { due: e.target.value }, "due date", t.due || "no date", e.target.value || "no date")}
           className={cls("text-[10px] font-mono border border-transparent hover:border-slate-300 focus:border-blue-400 rounded px-0.5 py-0 bg-transparent flex-none w-[7.2rem] cursor-pointer",
             late ? "text-red-600 font-semibold" : "text-slate-500")} />
+      </div>
+    );
+  };
+
+  /* The log, newest first, under whichever row was asked for. Deliberately
+     plain: a date, a name, and the two values. "Nikhil → Javad" answers the
+     question people actually open this for, which is not "was it changed"
+     but "who changed it, and what was it before". */
+  const editLog = (t) => {
+    const edits = Array.isArray(t.edits) ? t.edits : [];
+    if (showEdits !== t.id || !edits.length) return null;
+    return (
+      <div key={t.id + "-log"} className="pl-6 pb-1 space-y-0.5 border-l-2 border-slate-100 ml-1">
+        {[...edits].reverse().map((e, i) => (
+          <p key={i} className="text-[10.5px] text-slate-400 leading-snug">
+            <span className="font-mono">{fmtDate(e.at)}</span>
+            {" · "}{nameOf(e.by)} changed the {e.field}
+            {e.from || e.to ? <> from <span className="text-slate-600">{e.from || "—"}</span> to <span className="text-slate-600">{e.to || "—"}</span></> : null}
+          </p>
+        ))}
       </div>
     );
   };
@@ -4159,7 +4234,8 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
               {roots.map((r) => (
                 <React.Fragment key={r.id}>
                   {taskRow(r, 0)}
-                  {subsOf(r.id).map((k) => taskRow(k, 1))}
+                  {editLog(r)}
+                  {subsOf(r.id).map((k) => <React.Fragment key={k.id}>{taskRow(k, 1)}{editLog(k)}</React.Fragment>)}
                   {subFor === r.id && (
                     <div className="flex items-center gap-1.5 pl-6">
                       <span className="text-slate-300 text-[11px] flex-none">↳</span>
