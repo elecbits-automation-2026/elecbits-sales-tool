@@ -766,6 +766,61 @@ export async function deleteContact(id: string, orgId: string): Promise<boolean>
   return ok(error, "deleteContact");
 }
 
+/* ─── TWO PROJECTS THAT WERE ALWAYS ONE ────────────────────────────────────
+   The same job gets opened twice — once as "Home" and once as
+   "Distribution", once by the person who took the call and once by the
+   person who logged it — and from then on the account reads as two
+   pipelines. Half the tasks on one, half the touches on the other, two
+   temperatures, two next steps, and no single card that tells the truth.
+
+   Deleting the duplicate loses whatever was filed against it. So: move the
+   work first, delete second.
+
+   WHAT MOVES — everything that is a record of work, repointed at the
+   surviving deal: tasks, logged touches, promises, LLDs, RFQ links and
+   meetings. Every one of those is `on delete set null`, which is why
+   deleting alone would have quietly orphaned them company-wide rather than
+   destroying them: visible nowhere, attached to nothing.
+
+   WHAT DIES — the duplicate's own phase history: deal_moves, deal_stages
+   and temperature_moves, which cascade. Two interleaved stage histories
+   cannot be merged into one honest sequence, and inventing one would be
+   worse than losing the shorter of the two. The caller is told this before
+   it runs, not after.
+
+   Not a transaction. PostgREST gives no way to wrap six updates and a
+   delete in one, so a failure part-way leaves some work moved and the
+   source deal still standing — recoverable by running it again, which is
+   why every step is idempotent and the delete comes last. A half-merge
+   that keeps both deals beats a completed delete that stranded the work. */
+export type MergeCount = { table: string; moved: number };
+
+export async function mergeDeals(sourceId: string, targetId: string): Promise<{
+  ok: boolean; moved: MergeCount[]; error?: string;
+}> {
+  if (!sourceId || !targetId || sourceId === targetId) {
+    return { ok: false, moved: [], error: "Pick two different projects." };
+  }
+  const moved: MergeCount[] = [];
+  for (const t of ["tasks", "org_activities", "commitments", "llds", "rfq_links", "meetings"] as TableName[]) {
+    const { data, error } = await tbl(supabase, t)
+      .update({ deal_id: targetId }).eq("deal_id", sourceId).select("id");
+    if (error) {
+      // A table this database has not got yet is not a failure; anything
+      // else is, and we stop with the source deal intact.
+      if (/does not exist|column|relation/i.test(error.message || "")) continue;
+      return { ok: false, moved, error: "Could not move " + t + ": " + error.message };
+    }
+    if (data && data.length) moved.push({ table: t, moved: data.length });
+  }
+  const { error: delErr } = await tbl(supabase, "deals").delete().eq("id", sourceId);
+  if (delErr) {
+    return { ok: false, moved,
+      error: "The work was moved, but the duplicate could not be removed: " + delErr.message };
+  }
+  return { ok: true, moved };
+}
+
 // Remove a deal outright — for the duplicate that gets opened twice, or the
 // one a migration brought in by mistake. Deliberately an explicit act, never
 // part of a sync (syncDeals is upsert-only, so one stale browser array can

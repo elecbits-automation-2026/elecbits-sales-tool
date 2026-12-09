@@ -15,7 +15,7 @@ import {
   syncTasks, syncLlds, syncQuestionSet, mintClientId, submitProjectRequest,
   loadChat, loadChatDates, saveChat, saveSession, loadAllIdeas,
   loadTouches, loadRecentTouches, saveTouch, deleteTouch, loadCommitments, saveCommitments,
-  deleteTask, deleteScrum, deleteDeal,
+  deleteTask, deleteScrum, deleteDeal, mergeDeals,
   saveDealPlan, setTemperature, loadScrumSessions, upsertScrumSession,
   saveRfqLink, setRequestOvertake, deleteCompany, removeFromRoster, setCapacity, loadClientLog, loadAllClientLogs,
   mintSopClientId, loadIntakeDrafts, upsertIntakeSession, deleteIntakeSession, sopMigrationPresent,
@@ -132,25 +132,30 @@ const classifyTask = (s) => {
   if (ARTIFACT_NOUN.test(s)) return ["produce", "file"];
   return ["generic", "none"];
 };
+/* The offline bank, used when the AI is unreachable. TWO close questions
+   each, matching what the prompt now asks for: the first carries the
+   substance, the second carries what is owed next. Where three used to ask
+   "who / what came of it / what next", the first two are folded together —
+   nobody answers "who did you meet" without saying what happened. */
 const QUESTION_BANK = {
   produce: { prep: ["What exactly are you producing, and who is it for?", "What numbers or inputs do you need before you start?", "Where will you save it when it's done?"],
-             close: ["What did you produce, and what is it called?", "What are the key numbers in it?", "Who has it now, and what do they do next?"] },
+             close: ["What did you produce, what is it called, and what are the key numbers in it?", "Who has it now, and what do they do next?"] },
   visit: { prep: ["What is the purpose of this visit?", "Who are you meeting, and what are you carrying?", "What must you walk out with?"],
-           close: ["Who did you meet, and what did you see?", "What came out of it?", "What is the next step, and by when?"] },
+           close: ["Who did you meet, what did you see, and what came out of it?", "What is the next step, and by when?"] },
   meeting: { prep: ["What is this meeting actually about?", "What agenda or material will you take in?", "What outcome do you want to walk out with?"],
-             close: ["Did they agree — what date and time?", "What did you tell them the meeting is about?", "What did you commit to before it?"] },
+             close: ["Did they agree to meet, on what date, and what did you tell them it is about?", "What did you commit to send before it, and by when?"] },
   call: { prep: ["What is the one thing you need out of this call?", "What will they push back on, and what's your answer?", "What do you need in front of you before you dial?"],
-          close: ["Who did you speak to, and what did they say?", "What was agreed, or refused?", "What is the next step, and by when?"] },
+          close: ["Who did you speak to, what did they say, and what was agreed or refused?", "What is the next step, and by when?"] },
   followup: { prep: ["What are you chasing, and when did you last ask?", "What deadline will you put on it?", "What happens if they don't respond this time?"],
-              close: ["What did they come back with?", "Has the thing you were chasing moved?", "What is the next step, and by when?"] },
+              close: ["What did they come back with, and has the thing you were chasing moved?", "What is the next step, and by when?"] },
   send: { prep: ["What exactly are you sending, and to whom?", "Does anyone need to approve it first?", "What do you want them to do after reading it?"],
-          close: ["What did you send, and to whom?", "When did it go out?", "What response are you expecting, and by when?"] },
+          close: ["What did you send, to whom, and when did it go out?", "What response are you expecting, and by when?"] },
   price: { prep: ["What is your target number, and your walk-away?", "How will you justify it?", "What can you trade instead of a discount?"],
-           close: ["What number was discussed, and how did they react?", "What did you concede or hold?", "What is the next step, and by when?"] },
+           close: ["What number was discussed, how did they react, and what did you concede or hold?", "What is the next step, and by when?"] },
   attended: { prep: ["What must you walk out of this with?", "Who from their side will be in the room?", "What will you show or take in?"],
-              close: ["Who attended, from both sides?", "What was agreed, and what was pushed back on?", "What is the next step, and by when?"] },
+              close: ["Who attended from both sides, what was agreed, and what was pushed back on?", "What is the next step, and by when?"] },
   generic: { prep: ["What does 'done' look like for this?", "What do you need before you can start?", "Who else is involved?"],
-             close: ["What exactly did you do?", "What was the outcome?", "What happens next, and by when?"] },
+             close: ["What exactly did you do, and what was the outcome?", "What happens next, and by when?"] },
 };
 const EVIDENCE_WHAT = {
   file: "the document you produced",
@@ -186,8 +191,13 @@ const fallbackBrief = (t) => {
            tip: "", source: "fallback", at: nowTS() };
 };
 const cleanBrief = (b) => {
-  const arr = (x) => (Array.isArray(x) ? x : []).map((q) => String(q || "").trim()).filter(Boolean).slice(0, 4);
-  const prep = arr(b && b.prep), close = arr(b && b.close);
+  const arr = (x, cap) => (Array.isArray(x) ? x : []).map((q) => String(q || "").trim()).filter(Boolean).slice(0, cap);
+  /* TWO CLOSE QUESTIONS, ENFORCED HERE and not merely asked for. A prompt
+     that says "exactly two" is obeyed most of the time, and the times it
+     is not are the times somebody closing six tasks gets eighteen boxes.
+     The cap is the guarantee; the prompt is what makes the surviving two
+     the right two rather than the first two of four. */
+  const prep = arr(b && b.prep, 4), close = arr(b && b.close, 2);
   if (prep.length < 2 || close.length < 2) return null;
   const raw = (b && b.evidence && b.evidence.kind) || (b && b.artifact && b.artifact.required ? "file" : "none");
   const kind = ["file", "link", "none"].includes(raw) ? raw : "none";
@@ -214,15 +224,21 @@ const briefSystem = (t, comp, who) => [
   "",
   "JOB 2 — write the questions, about THIS task, in the salesperson's own language.",
   "prep: 2 to 4 questions asked BEFORE the work, that make them think about what they are walking into. Specific to this task and this company — never generic process questions.",
-  "close: 2 to 4 questions asked AFTER, that prove the work actually happened. Ask for outcomes, names, dates, numbers, commitments.",
+  "",
+  "close: EXACTLY TWO questions asked AFTER, and between them they must cover the whole task. Two, not three, not four — a person closing six tasks answers twelve questions, and the fourth one on each is always the one answered 'yes' without reading.",
+  "  Question 1 — WHAT HAPPENED. The substance: who was spoken to, what they said, what was agreed or refused, the number quoted, what was produced and what is in it. Fold the specifics into one question so nothing is lost by there being only two.",
+  "  Question 2 — WHAT IS OWED NOW. The next step and its date, or what is being waited on and from whom. If this task moved nothing, that is the answer and it should be sayable.",
+  "Each must be answerable in a sentence or two by the person who did the work, and unanswerable by someone who did not. That is the test of relevance: if it could be answered without having done the task, it is the wrong question.",
+  "Name the client, the person or the document in the wording where you can — 'What did Shiv say about the LLD timeline?' beats 'What was the outcome?'.",
+  "",
   "Worked example. Task: 'Ask the account owner for a meeting to discuss price.'",
   "  good prep: What is this meeting actually about? · What agenda will you take in? · What will you show or present? · What outcome do you want to walk out with?",
-  "  good close: Did they agree, and on what date? · What did you tell them it was about? · What did you commit to send before it?",
-  "  bad, never do this: What file did you produce? · Where is it stored?",
-  "Rules: one sentence each, 14 words maximum, plain English, no numbering, no jargon. Never ask for a file name or a Drive path in your questions — the form collects those itself.",
+  "  good close (exactly two): Did they agree to meet, on what date, and what did you tell them it is about? · What did you commit to send before it, and by when?",
+  "  bad close: What file did you produce? · Where is it stored? · Anything else? — the first two are collected by the form, the third is noise.",
+  "Rules: one sentence each, plain English, no numbering, no jargon. A prep question stays under 14 words; a close question may run to 22, because two of them carry what four used to. Never ask for a file name or a Drive path — the form collects those itself.",
   "",
-  "Reply with ONLY this line and nothing else:",
-  "BRIEF_JSON {\"kind\":\"two-word label, e.g. meeting request / quote / client meeting\",\"evidence\":{\"kind\":\"file|link|none\",\"what\":\"what to hand over, e.g. the MoM or a Fireflies transcript link\"},\"prep\":[\"...\"],\"close\":[\"...\"],\"tip\":\"one blunt sentence of advice, or empty\"}",
+  "Reply with ONLY this line and nothing else. \"close\" must hold exactly two strings:",
+  "BRIEF_JSON {\"kind\":\"two-word label, e.g. meeting request / quote / client meeting\",\"evidence\":{\"kind\":\"file|link|none\",\"what\":\"what to hand over, e.g. the MoM or a Fireflies transcript link\"},\"prep\":[\"...\"],\"close\":[\"...\",\"...\"],\"tip\":\"one blunt sentence of advice, or empty\"}",
 ].filter(Boolean).join("\n");
 
 const verdictSystem = (t, comp, brief, qa, file, path, link, driveCheck) => [
@@ -3655,6 +3671,44 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
   // Typing the code is the guard: this cannot be undone, and the deal's own
   // history goes with it. Tasks and RFQ links survive, detached to the
   // company, so nobody's work disappears with the wrong click.
+  /* ─── MERGING A DUPLICATE INTO THE REAL PROJECT ──────────────────────────
+     One job opened twice — "Home" and "Distribution" on the same client —
+     leaves two pipelines, each holding half the tasks and half the touches,
+     and no card that tells the truth about either.
+
+     Deleting the spare is not the answer: its tasks and touches are
+     `on delete set null`, so they would survive attached to nothing,
+     company-wide and visible in no deal room. The work has to move first.
+
+     This deal is the one that GOES. The picker names the one that stays,
+     so the sentence reads the way the action does. */
+  const [mergeInto, setMergeInto] = useState("");
+  const [merging, setMerging] = useState(false);
+  const mergeTargets = (deals || []).filter((x) => x.companyId === d.companyId && x.id !== d.id);
+  const mergeDeal = async () => {
+    const target = mergeTargets.find((x) => x.id === mergeInto);
+    if (!target || merging) return;
+    const mine = (data.tasks || []).filter((t) => t.dealId === d.id).length;
+    const touches = "its logged calls, mails and meetings";
+    if (!window.confirm(
+      "Merge " + d.did + (dealProduct(d) ? " (" + dealProduct(d) + ")" : "") + " INTO "
+      + target.did + (dealProduct(target) ? " (" + dealProduct(target) + ")" : "") + "?\n\n"
+      + "Everything filed against " + d.did + " moves across: " + (mine ? mine + " task(s), " : "")
+      + touches + ", promises, LLDs and RFQ links.\n\n"
+      + d.did + " is then deleted, and its own phase and temperature history goes with it — "
+      + "two stage histories cannot be merged into one honest sequence.\n\nThis cannot be undone.")) return;
+
+    setMerging(true);
+    const r = await mergeDeals(d.id, target.id);
+    setMerging(false);
+    if (!r.ok) { window.alert(r.error || "Merge failed — nothing was deleted. Try again."); return; }
+    // Mirror it locally so the board is right before the next reload.
+    if (saveTasks) saveTasks((data.tasks || []).map((t) => (t.dealId === d.id ? { ...t, dealId: target.id } : t)));
+    if (data.setRfq) data.setRfq((data.rfq || []).map((l) => (l.dealId === d.id ? { ...l, dealId: target.id } : l)));
+    saveDeals(deals.filter((x) => x.id !== d.id));
+    onClose();
+  };
+
   const delDeal = async () => {
     const open = (data.tasks || []).filter((t) => t.dealId === d.id && t.status !== "done").length;
     const links = (data.rfq || []).filter((l) => l.dealId === d.id).length;
@@ -3902,12 +3956,36 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
                 contact and says so, so nobody mistakes it for a real answer. */}
             <p className="text-xs text-slate-400 mt-1 flex items-center gap-1.5 flex-wrap">
               <Users size={12} className="text-slate-400" />
-              <Sel className="w-48 text-xs py-0.5" value={d.contactId || ""}
-                onChange={(e) => patchDeal({ contactId: e.target.value })}>
-                <option value="">— company contact —</option>
-                {(data.contacts || []).filter((x) => x.companyId === d.companyId)
-                  .map((x) => <option key={x.id} value={x.id}>{x.name}{x.role ? " · " + x.role : ""}</option>)}
-              </Sel>
+              {/* THE PICKER SHOWS WHO IS ACTUALLY ON THE PROJECT.
+
+                  It used to read "— company contact —" whenever this deal
+                  had no contact of its own. That is literally true and
+                  reads as EMPTY — people added a contact on the company,
+                  came back here, saw a blank-looking box and reported the
+                  contact missing, while the resolved name sat in the line
+                  beside it the whole time.
+
+                  So the unset option now carries the name that is in force,
+                  marked as coming from the company. Nothing is written to
+                  the deal: picking a person still overrides, and picking
+                  this entry still means "whoever the company's primary is",
+                  which keeps following the company if it changes. */}
+              {(() => {
+                const mine = (data.contacts || []).filter((x) => x.companyId === d.companyId);
+                const poc = dealContact(d, comp, data.contacts);
+                const fallbackLabel = poc && poc.inherited
+                  ? poc.name + (poc.role ? " · " + poc.role : "") + " — from the company"
+                  : mine.length ? "— pick the contact for this project —"
+                  : "— no contact on this client —";
+                return (
+                  <Sel className="w-56 text-xs py-0.5" value={d.contactId || ""}
+                    title="Who to call about this project. Unset follows the company's primary contact."
+                    onChange={(e) => patchDeal({ contactId: e.target.value })}>
+                    <option value="">{fallbackLabel}</option>
+                    {mine.map((x) => <option key={x.id} value={x.id}>{x.name}{x.role ? " · " + x.role : ""}</option>)}
+                  </Sel>
+                );
+              })()}
               {(() => {
                 const poc = dealContact(d, comp, data.contacts);
                 if (!poc) return <span className="text-amber-700">no contact on file — add one on the company page</span>;
@@ -3918,6 +3996,27 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
             </p>
           </div>
           {comp && <button onClick={() => { onClose(); openCompany(comp.id); }} className="text-xs text-blue-600 hover:underline">open the company →</button>}
+          {/* Merge sits beside delete because it is the thing people reach
+              for delete to do. Only shown when there IS another project on
+              this client to merge into. */}
+          {(me.role === "admin" || d.ownerId === me.id) && mergeTargets.length > 0 && (
+            <span className="flex items-center gap-1 flex-none">
+              <Sel className="w-40 text-xs py-0.5" value={mergeInto} disabled={merging}
+                title="Merge this project into another on the same client"
+                onChange={(e) => setMergeInto(e.target.value)}>
+                <option value="">merge into…</option>
+                {mergeTargets.map((x) => (
+                  <option key={x.id} value={x.id}>{dealProduct(x) || x.did}</option>
+                ))}
+              </Sel>
+              {mergeInto && (
+                <Btn size="sm" kind="danger" className="" title="Move everything across and delete this one"
+                  disabled={merging} onClick={mergeDeal}>
+                  {merging ? <Loader2 size={11} className="animate-spin" /> : <GitBranch size={11} />} Merge
+                </Btn>
+              )}
+            </span>
+          )}
           {/* Deleting stays with the primary and admins. A secondary can work
               the deal; destroying it is the accountable person's call. */}
           {(me.role === "admin" || d.ownerId === me.id) && (
