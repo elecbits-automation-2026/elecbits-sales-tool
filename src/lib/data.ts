@@ -293,6 +293,9 @@ export async function loadWorkspace() {
     steps: t.steps || [], conditions: t.conditions || [],
     // 22-task-stage.sql. "" not null — the <select> binds to a string.
     stage: t.stage || "",
+    // 36-task-edits.sql — [] on a database that has not run it yet, so the
+    // panel renders "no changes" rather than throwing.
+    edits: Array.isArray(t.edits) ? t.edits : [],
   }));
 
   const lldsOut = llds.map((l: any) => ({
@@ -343,14 +346,24 @@ export async function syncTasks(tasks: any[]): Promise<boolean> {
     branched_from: t.branchedFrom || null,
     steps: t.steps || [], conditions: t.conditions || [],
     stage: t.stage || null,
+    // 36-task-edits.sql — who changed what, appended by the app.
+    edits: Array.isArray(t.edits) ? t.edits.slice(-40) : [],
   }));
   // Upsert only. Tasks are created by everyone from everywhere (scrums,
   // assistant, comms, branches) — pruning against one browser's possibly
   // stale array would silently delete a teammate's fresh tasks. Deletion is
   // an explicit act: deleteTask().
   if (!rowsIn.length) return true;
-  const { error } = await tbl(supabase, "tasks").upsert(rowsIn, { onConflict: "id" });
-  return ok(error, "syncTasks");
+  let r = await tbl(supabase, "tasks").upsert(rowsIn, { onConflict: "id" });
+  /* 36-task-edits.sql may not have been run. Drop the column and retry
+     rather than failing the whole save: losing the audit line is bad,
+     losing the edit itself is worse, and a silent drop would read as "the
+     tool does not record that" — so the gap is reported. */
+  if (r.error && /edits/i.test(r.error.message || "")) {
+    schemaGaps.add("tasks.edits — run supabase/36-task-edits.sql to keep the task change log");
+    r = await tbl(supabase, "tasks").upsert(rowsIn.map(({ edits, ...rest }) => rest), { onConflict: "id" });
+  }
+  return ok(r.error, "syncTasks");
 }
 
 export async function deleteTask(id: string): Promise<boolean> {
