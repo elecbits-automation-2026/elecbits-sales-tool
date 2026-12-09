@@ -2489,12 +2489,30 @@ const reqSystem = (comp) => [
    Schneider Electric deal reads identically, and the model happily writes a
    next step about the wrong product. The deal's own context and its own
    contact are the grounding that makes the difference concrete. */
+/* How much of the context box reaches a prompt. One constant, so the limit
+   the UI warns about and the limit the prompt applies cannot drift apart —
+   which is the only way a truncation warning is worth having. */
+const CONTEXT_TO_AI = 6000;
+
 const dealIdentity = (d, comp, contacts) => {
   const poc = dealContact(d, comp, contacts);
   return [
     "THIS DEAL: " + (d.did || "") + (dealProduct(d) ? " — " + dealProduct(d) : "")
       + " · client " + ((comp && comp.name) || "unknown") + ".",
-    d.context ? "WHAT THIS PROJECT IS: " + String(d.context).slice(0, 1200) : "",
+    /* 6000, not 1200. A project brought in from before the tool existed —
+       Ola Electric, say — arrives with a year of history, and this box is
+       where it gets typed. The box took all of it, saved all of it and
+       showed all of it back; this line then handed the model the first
+       paragraph and nothing said so. The reported symptom was the model
+       advising a first-contact task on a project already a year in,
+       which is exactly what it would do having read only the opening. */
+    d.context ? "WHAT THIS PROJECT IS, AND WHAT HAS ALREADY HAPPENED ON IT:\n"
+      + String(d.context).slice(0, CONTEXT_TO_AI)
+      + (String(d.context).length > CONTEXT_TO_AI ? "\n…[the rest is cut — say so if the answer depends on it]" : "") : "",
+    /* How old the thing is, because "created today" and "running since
+       March" need different next steps and the model cannot tell from a
+       context paragraph which it is reading. */
+    d.createdAt ? "ON THE BOARD SINCE: " + fmtDate(d.createdAt) : "",
     poc ? "THIS PROJECT'S CONTACT: " + contactLine(poc)
           + (poc.inherited ? " (the company's general contact — this project has no named person yet)" : "") : "",
     "This client may have OTHER projects running with other contacts and other requirements."
@@ -2505,7 +2523,12 @@ const dealIdentity = (d, comp, contacts) => {
 
 function dealEvidence(deal, comp, tasks, touches, commits, deals) {
   const lines = [];
-  for (const t of (touches || []).filter((x) => belongsToDeal(x, deal, deals)).slice(0, 10)) {
+  /* 25, not 10. Ten is plenty for a deal opened last week and nowhere near
+     enough for one imported with its back-history logged call by call —
+     there the ten newest are the tail of the story and the model never
+     sees how it started. These are one short line each; 25 of them is a
+     paragraph, not a database. */
+  for (const t of (touches || []).filter((x) => belongsToDeal(x, deal, deals)).slice(0, 25)) {
     const w = t.ai || {};
     lines.push(fmtDate(t.at) + " " + t.kind + " (" + (t.direction === "in" ? "they came to us" : "we reached out") + "): "
       + (t.subject || "") + (w.temperature ? " · write-up read " + w.temperature : "")
@@ -2515,7 +2538,7 @@ function dealEvidence(deal, comp, tasks, touches, commits, deals) {
     lines.push("open promise (" + cm.side + "): " + cm.what + (cm.due ? " by " + fmtDate(cm.due) : ""));
   const open = (tasks || []).filter((t) => t.status !== "done" && belongsToDeal(t, deal, deals));
   if (open.length) lines.push("open tasks: " + open.slice(0, 5).map((t) => t.title).join(" · "));
-  const hist = (deal.history || []).slice(-3);
+  const hist = (deal.history || []).slice(-8);
   for (const h of hist) lines.push("stage " + (h.from ? stageName(h.from) + "→" : "") + stageName(h.to) + " " + fmtDate(h.at) + (h.summary ? ": " + String(h.summary).slice(0, 120) : ""));
   return lines.join("\n");
 }
@@ -2757,21 +2780,32 @@ function DealContext({ deal, onSave }) {
     return (
       <button onClick={() => setOpen(true)}
         className="w-full text-left text-xs text-amber-800 bg-amber-50/60 border border-amber-200 rounded-lg px-3 py-2 hover:border-amber-400">
-        + Say what this project is — one or two lines. The copilot reads it, and it is what stops it answering about this client's other projects.
+        + Say what this project is, and what has already happened on it. Two lines for a new deal; paste the whole back-history for one that started before the tool. Every AI here reads it.
       </button>
     );
   }
   return (
     <div className="border border-slate-200 rounded-lg p-3">
-      <Lbl>What this project is</Lbl>
+      <Lbl>What this project is, and what has already happened</Lbl>
       <TA value={v} onChange={(e) => setV(e.target.value)}
         onBlur={() => { if (dirty) onSave(v.trim()); }}
-        className="min-h-16 mt-1 text-[13px]"
-        placeholder="e.g. Retrofit WiFi dongle for their existing UPS range — 5k units/yr, needs BIS. Different team from the DPB work." />
+        className="min-h-24 mt-1 text-[13px]"
+        placeholder={"e.g. Retrofit WiFi dongle for their existing UPS range — 5k units/yr, needs BIS. Different team from the DPB work.\n\n"
+          + "For a project that started before this tool: paste the history. Who was spoken to, what was quoted, what was sent, where it stalled. The AI reads this before it suggests anything."} />
       <p className="text-[11px] text-slate-400 mt-1">
         Read by the copilot, the phase kickoff and the next-step suggestions — for this project only.
         {dirty ? " Unsaved — click outside to save." : ""}
       </p>
+      {/* TRUNCATION IS NEVER SILENT. The box takes any amount and saves any
+          amount; the prompts take the first 6000 characters. Somebody who
+          pastes a year of history and is quietly given a paragraph of it
+          would have no way to know why the advice is wrong. */}
+      {v.length > CONTEXT_TO_AI && (
+        <p className="text-[11px] text-amber-700 mt-1">
+          {v.length.toLocaleString()} characters saved, but only the first {CONTEXT_TO_AI.toLocaleString()} reach the AI.
+          Put the part that decides the next step near the top, or log the older events in Comms instead — those are read separately.
+        </p>
+      )}
     </div>
   );
 }
@@ -3542,6 +3576,17 @@ const realignSystem = (d, comp, taskLines, ev, contacts) => [
   "DEAL: " + (comp ? comp.name : "") + " · phase " + (d.temperature || "cold") + " · ₹" + (d.value || 0),
   "OPEN TASKS ON THE DEAL — this list IS the deal's commitment; there is no separate 'next step' beside it:\n" + (taskLines || "(none)"),
   "THE RECORD (newest first):\n" + (ev || "(thin)"),
+  /* Projects are imported mid-flight, with a year of history typed into
+     the context box and logged as back-dated touches. Read quickly, that
+     still looks like a cold deal with no tasks on it, and the obvious
+     suggestion is "make first contact" — on an account somebody has been
+     working since March. Say so explicitly; the model has the history, it
+     just needs telling that the history outranks the empty task list. */
+  "THIS PROJECT MAY PREDATE THE TOOL. Read the background and the record before you propose anything:"
+    + " where they say work has already happened — a quote sent, a sample shipped, a spec agreed, people already talking —"
+    + " that IS where the deal stands, whatever the task list looks like. An empty task list on an old project means nobody"
+    + " has written the next step down yet, NOT that nothing has happened. Never propose making first contact, introducing"
+    + " Elecbits, or gathering a requirement that the record shows was gathered. Pick up from the last real event.",
   "Rebuild the list into the SHARPEST minimal set that carries this phase:",
   "• merge duplicates and near-duplicates (drop the extras) • drop obsolete or irrelevant ones • fix vague titles to action-first and specific • fix dues into a realistic order • add what is missing (max 3). NEVER drop a task marked [in progress] or [written by the user] — those are theirs, not yours to tidy; you may retitle or re-date them, nothing more.",
   'Reply with ONE short line of reasoning, then exactly: REALIGN_JSON {"summary":"what changed, one line","ops":[{"op":"drop","task":"title, close to verbatim"} | {"op":"retitle","task":"old title","title":"new title"} | {"op":"due","task":"title","due":"YYYY-MM-DD"} | {"op":"add","title":"...","due":"YYYY-MM-DD"}]}',
