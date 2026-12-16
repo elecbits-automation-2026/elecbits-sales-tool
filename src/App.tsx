@@ -22,7 +22,7 @@ import {
   loadRfqLinks, loadRequests, loadContacts, saveContact, deleteContact, schemaGaps,
 } from "./lib/data";
 import { registerClient, registerDeal, registerPeek, registerStatus } from "./lib/register";
-import { belongsToDeal, soleDealId, matchDeal, dealContact, contactLine, nextStepState, dealSignal, onDeal, onDealAny, dealPeople } from "./lib/scope";
+import { belongsToDeal, soleDealId, matchDeal, dealContact, contactLine, nextStepState, dealSignal, onDeal, onDealAny, dealPeople, detachChildren } from "./lib/scope";
 import { searchBrain, brainContext, brainStatus, brainLearn, brainFolders, setBrainFolder } from "./lib/brain";
 import { signInOrUp, signOut, currentAuthEmail, bootstrapFirstAdmin } from "./lib/auth";
 import {
@@ -3669,6 +3669,113 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
   };
   const nameOf = (id) => (users.find((u) => u.id === id) || {}).name || "nobody";
 
+  /* ─── DELETING A TASK — ADMIN ONLY ───────────────────────────────────────
+     Editing above is open to everyone, and that is deliberate: a change
+     leaves a name, a field and a before-value in the log, so an open
+     permission stays answerable. A delete leaves nothing behind to appeal
+     to. Same act, different permission — admins only.
+
+     It asks first and deletes second. One row at a time: armDelTask holds a
+     single id, so opening a confirm closes any other, and the id lives on
+     the component so a sync or a re-render cannot strand a row half-armed.
+
+     It removes ONLY the row clicked, which is what My Tasks does and what a
+     delete control is read to mean. Sub-tasks of a deleted parent are not
+     touched: `roots` (4035) admits any task whose branchedFrom is not in
+     openIds, so a sub-task whose parent is gone is promoted to the top
+     level rather than vanishing with it — and removeTask below nulls its
+     branchedFrom outright, so it is a root on its own terms. It stays on
+     the deal either way; whether it still RENDERS here is the pre-existing
+     `.slice(0, 8)` root cap's business, not this control's, which is why
+     the confirm says "stays on this deal" and not "stays on this list".
+     Cascading would also have taken
+     any task branched off this one when someone hit a blocker — separate
+     work, carried on the same `branchedFrom` field.
+
+     syncTasks never prunes, so the database row has to go explicitly —
+     deleteTask, src/lib/data.ts:369. There is no undo. */
+  const [armDelTask, setArmDelTask] = useState(null);
+  /* No four-second auto-disarm here, unlike the armed button in My Tasks.
+     That timer is right for a bare button that says "Sure — delete": if you
+     look away it should forget. This is a panel with a sentence in it, and
+     whipping it away while someone is still reading what they are about to
+     destroy is worse than leaving it open. The trash toggles it, cancel
+     closes it, and opening one closes any other. */
+  /* THE ORPHAN MUST BE CUT LOOSE IN LOCAL STATE TOO, or every later save dies.
+
+     branched_from is a self-FK with `on delete set null` (13-task-gate.sql:11),
+     so the database nulls a child's parentage the moment the parent row goes.
+     The browser does not know that. syncTasks upserts the WHOLE tasks array,
+     so the next save re-sends the child still pointing at the deleted id, the
+     FK rejects it, and because it is one batch NOTHING in that array is
+     written — not this change, not a tick, not a due date, not an edit-log
+     line — and it keeps failing on every save until the page is reloaded,
+     because local state never stops pointing at the dead id.
+
+     Nulling it here matches the database, and it is also what makes the
+     promotion honest: the child becomes a root through `!t.branchedFrom`
+     rather than through roots' `!openIds.has(...)` fallback. */
+  const removeTask = (t) => {
+    setArmDelTask(null);
+    deleteTask(t.id);
+    saveTasks(detachChildren(tasks, t.id));
+  };
+  /* THE CONFIRM IS NOT IN THE ROW, and that is two decisions, both measured.
+
+     Swapping the trash icon for the word "delete" in place pulled every
+     control on the row 19px left and, once the title lost that width and
+     wrapped, grew the row 17px taller — so clicking a trash moved the row
+     you were aiming at. Reserving a fixed slot wide enough for the word
+     fixed the jump but then cost every row that extra line permanently.
+
+     So the row keeps the bare 11px icon and nothing inside the row moves,
+     and the confirm opens underneath it, where editLog already opens. That
+     panel does push the rows below it down, which is the same thing the
+     edit log does and is read as "this row expanded", not as a jump. The
+     difference that matters is that it never moves the control you are
+     about to click. Opening it also puts the
+     confirm button somewhere the pointer is NOT, so a habitual double-click
+     on the trash cannot arm and fire in one gesture — which the in-row
+     version could. And it leaves room to say in plain words what is about
+     to happen, instead of hiding it in a title attribute nobody hovers. */
+  /* `dim` is for the Done list, whose whole row sits under opacity-60. A
+     child cannot be more opaque than its parent, so the standard slate-300
+     trash composited at 60% lands around #e0e6ed on white — about 1.25:1,
+     the least visible thing on the row and effectively a hidden control.
+     slate-400 under the same 60% puts it level with the name and the date
+     beside it: findable, and no louder than the row it belongs to. */
+  const delBtn = (t, dim) => {
+    if (me.role !== "admin") return null;
+    return (
+      <button onClick={() => setArmDelTask(armDelTask === t.id ? null : t.id)}
+        title="Delete this task — admins only"
+        className={cls("flex-none", armDelTask === t.id ? "text-red-600"
+          : (dim ? "text-slate-400" : "text-slate-300") + " hover:text-red-500")}>
+        <Trash2 size={11} />
+      </button>
+    );
+  };
+  const delConfirm = (t, depth) => {
+    if (armDelTask !== t.id) return null;
+    /* Only children that are still open AND still nested under this row:
+       a finished parent is not in openIds, so its children are already at
+       the top level and nothing moves when it goes. A finished child is
+       not on the open list to be promoted either. Counting those would
+       make the sentence below untrue. */
+    const kids = t.status === "done" ? 0
+      : tasks.filter((x) => x.branchedFrom === t.id && x.status !== "done").length;
+    return (
+      <div className={cls("flex items-start gap-2 rounded border border-red-200 bg-red-50 px-2 py-1.5 my-1", depth ? "ml-6" : "")}>
+        <p className="text-[10.5px] text-red-800 leading-relaxed mr-auto">
+          Delete “{t.title.length > 48 ? t.title.slice(0, 48) + "…" : t.title}” for everyone? There is no undo.
+          {kids > 0 && " Its " + kids + " sub-task" + (kids === 1 ? " stays" : "s stay") + " on this deal and move up a level."}
+        </p>
+        <Btn size="sm" kind="danger" onClick={() => removeTask(t)}><Trash2 size={11} /> Delete</Btn>
+        <button onClick={() => setArmDelTask(null)} className="text-[10.5px] text-slate-500 hover:text-slate-800 flex-none mt-0.5">cancel</button>
+      </div>
+    );
+  };
+
   const taskRow = (t, depth) => {
     const who = users.find((u) => u.id === t.assignee);
     const late = t.due && t.due < todayStr();
@@ -3731,6 +3838,7 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
           onChange={(e) => applyEdit(t, { due: e.target.value }, "due date", t.due || "no date", e.target.value || "no date")}
           className={cls("text-[10px] font-mono border border-transparent hover:border-slate-300 focus:border-blue-400 rounded px-0.5 py-0 bg-transparent flex-none w-[7.2rem] cursor-pointer",
             late ? "text-red-600 font-semibold" : "text-slate-500")} />
+        {delBtn(t)}
       </div>
     );
   };
@@ -4279,8 +4387,9 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
               {roots.map((r) => (
                 <React.Fragment key={r.id}>
                   {taskRow(r, 0)}
+                  {delConfirm(r, 0)}
                   {editLog(r)}
-                  {subsOf(r.id).map((k) => <React.Fragment key={k.id}>{taskRow(k, 1)}{editLog(k)}</React.Fragment>)}
+                  {subsOf(r.id).map((k) => <React.Fragment key={k.id}>{taskRow(k, 1)}{delConfirm(k, 1)}{editLog(k)}</React.Fragment>)}
                   {subFor === r.id && (
                     <div className="flex items-center gap-1.5 pl-6">
                       <span className="text-slate-300 text-[11px] flex-none">↳</span>
@@ -4310,14 +4419,18 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
                   {dealDone.map((t) => {
                     const who = users.find((u) => u.id === t.assignee);
                     return (
-                      <div key={t.id} className="flex items-center gap-2 py-0.5 opacity-60">
+                      <React.Fragment key={t.id}>
+                      <div className="flex items-center gap-2 py-0.5 opacity-60">
                         <Check size={11} className="text-green-600 flex-none" />
                         <span className="text-[12px] text-slate-500 line-through leading-snug mr-auto">{t.title}</span>
                         {who && <span className="text-[10px] text-slate-400 flex-none">{who.name.split(" ")[0]}</span>}
                         <span className="text-[10px] font-mono text-slate-400 flex-none w-[7.2rem] text-right">
                           {t.doneAt ? fmtDate(t.doneAt) : t.due ? fmtDate(t.due) : ""}
                         </span>
+                        {delBtn(t, true)}
                       </div>
+                      {delConfirm(t, 0)}
+                      </React.Fragment>
                     );
                   })}
                 </div>
@@ -10017,8 +10130,14 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
     ai: { ...(x.ai || {}), verdict: "admin", closedBy: me.id, closedAt: nowTS(),
           note: "Closed by an admin without the completion checks." },
   })));
-  // Deleting is explicit — the sync layer never prunes, so the DB row must go here.
-  const remove = (t) => { deleteTask(t.id); saveTasks(tasks.filter((x) => x.id !== t.id)); };
+  /* Deleting is explicit — the sync layer never prunes, so the DB row must go
+     here. The second line is not bookkeeping: branched_from is a self-FK with
+     `on delete set null` (13-task-gate.sql:11), so deleting a parent silently
+     nulls its children in the database while this browser still has them
+     pointing at the dead id. syncTasks upserts the whole array, so the next
+     save would be rejected by the FK in full — every task write in the
+     session, until a reload. Cut the children loose here as well. */
+  const remove = (t) => { deleteTask(t.id); saveTasks(detachChildren(tasks, t.id)); };
 
   /* Carried from the ODM PMS: a row offers only the buttons this viewer is
      allowed to press. Seeing a task is not the same as owning it — the
