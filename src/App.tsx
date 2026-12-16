@@ -2376,7 +2376,13 @@ function NewDealModal({ me, data, fixedCompany, onClose, onCreate }) {
   const [companyId, setCompanyId] = useState(fixedCompany ? fixedCompany.id : (companies[0] ? companies[0].id : ""));
   const [value, setValue] = useState("");
   const [product, setProduct] = useState("");
-  const [ownerId, setOwnerId] = useState(me.role === "agent" ? me.id : (users.find((u) => u.role === "agent") || me).id);
+  /* One list, used for both the options and the default. Picking the default
+     out of a different set than the dropdown offers is how a <Sel> ends up
+     showing one name and holding another. */
+  const owners = users.filter((u) => u.active !== false);
+  const [ownerId, setOwnerId] = useState(
+    me.role === "agent" ? me.id
+      : (owners.find((u) => u.role === "agent") || owners.find((u) => u.id === me.id) || owners[0] || me).id);
   const canPickOwner = me.role !== "agent";
   return (
     <Modal title={fixedCompany ? "New project · " + fixedCompany.name : "New deal"} onClose={onClose}
@@ -2403,9 +2409,23 @@ function NewDealModal({ me, data, fixedCompany, onClose, onCreate }) {
             onChange={(e) => setValue(e.target.value)}
             onWheel={(e) => e.currentTarget.blur()} />
         </Field>
+        {/* ANY ACTIVE PERSON, which is what every other people-picker in this
+            app already offers — the deal room's own owner and secondary-owner
+            pickers included (4168, 4176). This one filtered on role instead,
+            so admins and finance were missing from the list while being
+            perfectly valid owners everywhere else: a deal could be handed to
+            them from the deal room but never created under them here, and the
+            name simply was not in the dropdown to explain why.
+
+            It also removed a real failure. `ownerId` defaults to the first
+            agent, and a <Sel> whose value matches no <option> displays the
+            first option while state still holds the other id — so the deal
+            was created under someone the person never saw selected. With the
+            list and the default now drawn from the same set, that cannot
+            happen. Inactive people stay out, here and everywhere else. */}
         <Field label="Deal owner">
           <Sel value={ownerId} onChange={(e) => setOwnerId(e.target.value)} disabled={!canPickOwner}>
-            {users.filter((u) => u.role === "agent" || u.role === "dept_head").map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+            {owners.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
           </Sel>
         </Field>
         <p className="text-xs text-slate-500">New deals always start at <span className="font-medium">Lead</span>. Every stage move after this goes through the AI gate — no silent drags.</p>
