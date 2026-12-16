@@ -319,3 +319,31 @@ export function nextStepState(
   // caller can say which.
   return { ...base, unowned: live.length, closedOut: live.length === 0 && mine.length > 0 };
 }
+
+/* ─── DELETING A TASK THAT HAS CHILDREN ──────────────────────────────────
+   `branched_from` is a self-FK on sales.tasks with `on delete set null`
+   (supabase/13-task-gate.sql:11). Deleting a parent therefore nulls its
+   children's parentage IN THE DATABASE, while the browser carries on
+   holding them pointed at an id that no longer exists.
+
+   That matters because syncTasks upserts the WHOLE tasks array in one
+   batch. Send one child still naming the dead parent and the FK rejects
+   the batch — so nothing in it is written: not the delete, not a tick,
+   not a due date, not an edit-log line. And since local state never stops
+   naming the dead id, it keeps failing on every save until the page is
+   reloaded. One deletion quietly ends writing for the session.
+
+   So the browser does to its own copy what the database already did.
+   Returns the array to save: the task gone, its children cut loose.
+
+   Cutting them loose is also the honest version of "the sub-tasks are
+   kept": a child with no branchedFrom is a top-level task on its own
+   terms, rather than one that only looks top-level because the parent it
+   still names has gone missing from the list. It does not touch a task
+   branched off this one for any other reason — same field, and the FK
+   nulls those too; it is the same necessary repair either way. */
+export const detachChildren = <T extends { id: string; branchedFrom?: string | null }>(
+  tasks: T[] | null | undefined, deletedId: string,
+): T[] => (Array.isArray(tasks) ? tasks : [])
+  .filter((t) => t && t.id !== deletedId)
+  .map((t) => (t.branchedFrom === deletedId ? { ...t, branchedFrom: null } : t));

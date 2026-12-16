@@ -10,7 +10,8 @@
 // is that case.
 
 import { belongsToDeal, dealContact, nextStepState, soleDealId, liveDeals,
-         dealPeople, onDeal, onDealAny, matchDeal, dealSignal } from "../src/lib/scope.ts";
+         dealPeople, onDeal, onDealAny, matchDeal, dealSignal,
+         detachChildren } from "../src/lib/scope.ts";
 
 let pass = 0, fail = 0;
 const results = [];
@@ -398,6 +399,55 @@ const both = [dpb, ups, dead, solo];
 
   check("no commit state at all → amber, never a crash",
     dealSignal(deal, null) === "amber" && dealSignal(null, null) === "amber", "safe");
+}
+
+/* 14 — deleting a task that has children.
+
+   The bug this pins down did not look like a delete bug. `branched_from`
+   is a self-FK with `on delete set null`, so removing a parent nulls its
+   children in the database — and the browser, still holding them pointed
+   at the dead id, re-sent them on the next whole-array upsert. The FK
+   rejected the batch, so NOTHING saved: not the delete, not a tick, not a
+   due date. And it kept failing on every save after that, because local
+   state never stopped naming the id. One click ended writing for the
+   session, with a red save flag and no explanation. */
+{
+  const P = { id: "t-parent", dealId: "deal-ups", status: "open" };
+  const C = { id: "t-child",  dealId: "deal-ups", status: "open", branchedFrom: "t-parent" };
+  const D = { id: "t-done",   dealId: "deal-ups", status: "done", branchedFrom: "t-parent" };
+  const U = { id: "t-other",  dealId: "deal-ups", status: "open", branchedFrom: "t-elsewhere" };
+  const all = [P, C, D, U];
+
+  const left = detachChildren(all, "t-parent");
+  check("the deleted task is gone", !left.some((t) => t.id === "t-parent"), left.map((t) => t.id));
+  check("everything else survives", left.length === 3, left.length);
+
+  check("THE BUG: no survivor still names the deleted parent",
+    !left.some((t) => t.branchedFrom === "t-parent"),
+    left.filter((t) => t.branchedFrom === "t-parent"));
+  check("…a finished child is cut loose too — it is upserted in the same batch",
+    left.find((t) => t.id === "t-done").branchedFrom === null,
+    left.find((t) => t.id === "t-done"));
+
+  check("a child of someone ELSE is left alone",
+    left.find((t) => t.id === "t-other").branchedFrom === "t-elsewhere",
+    left.find((t) => t.id === "t-other"));
+
+  check("the input array is not mutated",
+    C.branchedFrom === "t-parent" && all.length === 4, [C.branchedFrom, all.length]);
+
+  // A cut-loose child is a root on its own terms, not one that merely looks
+  // like a root because the parent it still names is missing from the list.
+  check("the child is now a genuine top-level task",
+    !left.find((t) => t.id === "t-child").branchedFrom, left.find((t) => t.id === "t-child"));
+
+  check("deleting a childless task changes nothing else",
+    detachChildren(all, "t-other").length === 3
+      && detachChildren(all, "t-other").every((t) => t.branchedFrom === C.branchedFrom || t.branchedFrom === undefined || t.branchedFrom === "t-elsewhere" || t.branchedFrom === "t-parent"),
+    detachChildren(all, "t-other"));
+
+  check("an unknown id removes nothing", detachChildren(all, "nope").length === 4, detachChildren(all, "nope").length);
+  check("no list, no crash", detachChildren(null, "t-parent").length === 0, "safe");
 }
 
 for (const [state, name, got] of results) {
