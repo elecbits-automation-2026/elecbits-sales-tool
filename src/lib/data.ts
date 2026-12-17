@@ -916,6 +916,53 @@ export async function upsertScrumSession(s: any): Promise<any | null> {
   return data ? sessionOut(data) : null;
 }
 
+/* ─── TARGETS FOR A NAMED PERIOD ───────────────────────────────────────────
+   sales.targets is keyed (person_id, period, metric) and this app has only
+   ever written the single literal "default" — one standing target per person
+   applied to every month, overwritten in place, with no record of what last
+   month's target was.
+
+   Period rows need NO migration: the unique key already allows them, and
+   "default" keeps meaning what it has always meant. The standing target
+   stays the fallback, so the Performance module is untouched and a person
+   with no period row is not suddenly reported as having no target.
+
+   `period` here is a dashboard period key — "2027-01", "2027-Q1", "FY26-27",
+   "2027" — and the one value that is NOT allowed is "default", which would
+   silently rewrite the standing target that every other screen reads.      */
+
+export async function loadPeriodTargets(): Promise<Record<string, Record<string, Record<string, number>>>> {
+  const { data, error } = await tbl(supabase, "targets")
+    .select("*").neq("period", TARGET_PERIOD);
+  if (error) { console.error("loadPeriodTargets", error.message); return {}; }
+  const out: Record<string, Record<string, Record<string, number>>> = {};
+  for (const r of data || []) {
+    const per = (out[r.period] = out[r.period] || {});
+    const who = (per[r.person_id] = per[r.person_id] || {});
+    who[r.metric] = Number(r.target || 0);
+  }
+  return out;
+}
+
+export async function savePeriodTargets(
+  period: string, byPerson: Record<string, Record<string, number>>
+): Promise<boolean> {
+  if (!period || period === TARGET_PERIOD) {
+    console.error("savePeriodTargets: refusing to write the standing target set");
+    return false;
+  }
+  const rowsIn: any[] = [];
+  for (const [personId, metrics] of Object.entries(byPerson || {})) {
+    for (const [metric, target] of Object.entries(metrics || {})) {
+      rowsIn.push({ person_id: personId, period, metric, target: Number(target || 0) });
+    }
+  }
+  if (!rowsIn.length) return true;
+  const { error } = await tbl(supabase, "targets")
+    .upsert(rowsIn, { onConflict: "person_id,period,metric" });
+  return ok(error, "savePeriodTargets");
+}
+
 export async function syncKpis(kpis: Record<string, Record<string, number>>): Promise<boolean> {
   const rowsIn: any[] = [];
   for (const [personId, metrics] of Object.entries(kpis || {})) {

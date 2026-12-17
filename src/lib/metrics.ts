@@ -164,8 +164,9 @@ export function growth(now: number, before: number): number | null {
 /* ── ONE DEFINITION OF EACH DEAL FACT ─────────────────────────────────────── */
 
 export type Deal = {
-  id: string; ownerId?: string; secondaryOwnerId?: string | null; companyId?: string;
+  id: string; did?: string; ownerId?: string; secondaryOwnerId?: string | null; companyId?: string;
   value?: number; stage?: string; temperature?: string; lost?: boolean;
+  lostInfo?: { summary?: string } | null;
   createdAt?: string; updatedAt?: string; product?: string;
   history?: Array<{ from?: any; to?: string; at?: string; by?: string; summary?: string }>;
   tempHistory?: Array<{ from?: any; to?: string; at?: string; by?: string; why?: string }>;
@@ -304,6 +305,17 @@ export function stageConversion(deals: Deal[]): Array<{ from: string; to: string
     const cur = phaseOfDeal(d);
     if (reached[cur]) reached[cur].add(d.id);
     if (isWon(d)) reached.won.add(d.id);
+  }
+  /* A funnel step must be monotonic: whatever reached a later phase
+     necessarily passed through every earlier one. Without this the rates go
+     above 100% — and they did, visibly: a deal won before temperature_moves
+     existed, or imported with no phase history, lands in `won` while nothing
+     ever recorded it entering `hot`, so "Hot → Closed Won" read 200%.
+     Folding each phase forward into the one before it is the honest reading
+     of "ever reached", and it makes a rate over 1 impossible by
+     construction rather than by hoping the history is complete. */
+  for (let i = ORDER.length - 2; i >= 0; i--) {
+    for (const id of reached[ORDER[i + 1]]) reached[ORDER[i]].add(id);
   }
   const out = [];
   for (let i = 0; i < ORDER.length - 1; i++) {

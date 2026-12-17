@@ -197,6 +197,13 @@ const TODAY = "2026-12-17";
     stageConversion([meter])[0].reached === 1, stageConversion([meter]));
   check("a rate with no denominator is null, not zero",
     stageConversion([]).every((r) => r.rate === null), stageConversion([]));
+  check("THE BUG: no step can exceed 100% — a deal won with no phase history still counts as having passed through",
+    c.every((r) => r.rate == null || r.rate <= 1), c.map((r) => [r.from + ">" + r.to, r.rate]));
+  check("…specifically: a win recorded with NO temperature history still counts at hot",
+    stageConversion([oldWin]).find((r) => r.from === "hot").reached === 1,
+    stageConversion([oldWin]));
+  check("reached never increases as the funnel narrows",
+    c.every((r, i) => i === 0 || c[i - 1].reached >= r.reached), c.map((r) => r.reached));
   check("conversion rate divides wins by DECIDED deals, not by all deals",
     conversionRate(ALL, DEC.from, DEC.to) === 0.5, conversionRate(ALL, DEC.from, DEC.to));
   check("THE BUG: adding a fresh lead does not move the conversion rate",
