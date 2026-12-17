@@ -322,12 +322,22 @@ export async function loadWorkspace() {
   // writes go through sales.upsert_contact (32-deal-contacts.sql).
   const contactsOut = contacts.map(contactOut);
 
+  /* The touch log, as rows rather than as prose.
+     loadWorkspace has always fetched every org_activities row — it is one of
+     the parallel selects above — and then thrown the structure away, keeping
+     only `{at, by, text}` flattened into each company's notes. That discarded
+     `kind`, `direction` and `occurred_at`, which is precisely what a report
+     needs: "meetings held in December by Amit" is unanswerable from a note
+     string. Returning the rows as well costs NO extra query. Notes stay
+     exactly as they were, so nothing that reads them changes. */
+  const touchesOut = activities.filter((a: any) => a && a.kind !== "note").map(touchOut);
+
   return {
     users, companies, deals: dealsOut, kpis, trainings: trainingsOut,
     worklogs: worklogsOut, knowledge: knowledgeOut, expenses: expensesOut,
     scrums: scrumsOut, memory: memoryOut, gates: gatesOut,
     tasks: tasksOut, llds: lldsOut, questionSets: qsetsOut, requests: requestsOut,
-    rfq: rfqOut, corePeople, contacts: contactsOut,
+    rfq: rfqOut, corePeople, contacts: contactsOut, touches: touchesOut,
   };
 }
 
@@ -1107,17 +1117,25 @@ export async function loadAllIdeas(): Promise<any[]> {
 // Client touches — every call, mail, WhatsApp, meeting or visit with a
 // client, and the promises made in them. org_activities is the touch log;
 // kind='note' rows stay the internal activity feed and are filtered out here.
+/* One mapping for a touch row, used by every reader of org_activities.
+   It was written inline inside loadTouches; the workspace now returns the
+   same rows for the dashboard, and two copies of this shape would drift the
+   first time a column was added. Note `at` is occurred_at — WHEN IT HAPPENED,
+   which is what a report must bucket by — while loggedAt is when somebody
+   typed it. Back-dating a call a week later moves it in every count here. */
+export const touchOut = (a: any) => ({
+  id: a.id, companyId: a.org_id, kind: a.kind, direction: a.direction,
+  subject: a.subject || "", body: a.body || "", contactName: a.contact_name || "",
+  at: a.occurred_at || a.at, loggedAt: a.at, author: a.author_id,
+  dealId: a.deal_id || "", meetingId: a.meeting_id || "",
+  link: a.link || "", driveFile: a.drive_file || "", source: a.source || "manual",
+  ai: a.ai || {},
+});
+
 export async function loadTouches(orgId: string): Promise<any[]> {
   const { data } = await tbl(supabase, "org_activities").select("*")
     .eq("org_id", orgId).neq("kind", "note").order("occurred_at", { ascending: false });
-  return (data || []).map((a: any) => ({
-    id: a.id, companyId: a.org_id, kind: a.kind, direction: a.direction,
-    subject: a.subject || "", body: a.body || "", contactName: a.contact_name || "",
-    at: a.occurred_at || a.at, loggedAt: a.at, author: a.author_id,
-    dealId: a.deal_id || "", meetingId: a.meeting_id || "",
-    link: a.link || "", driveFile: a.drive_file || "", source: a.source || "manual",
-    ai: a.ai || {},
-  }));
+  return (data || []).map(touchOut);
 }
 /* The same log, unfiltered by company and bounded: what the whole team has
    actually done with clients lately. The assistants were answering "what is

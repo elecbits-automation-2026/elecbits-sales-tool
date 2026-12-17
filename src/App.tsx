@@ -23,6 +23,7 @@ import {
 } from "./lib/data";
 import { registerClient, registerDeal, registerPeek, registerStatus } from "./lib/register";
 import { belongsToDeal, soleDealId, matchDeal, dealContact, contactLine, nextStepState, dealSignal, onDeal, onDealAny, dealPeople, detachChildren } from "./lib/scope";
+import { activityActuals } from "./lib/metrics";
 import { searchBrain, brainContext, brainStatus, brainLearn, brainFolders, setBrainFolder } from "./lib/brain";
 import { signInOrUp, signOut, currentAuthEmail, bootstrapFirstAdmin } from "./lib/auth";
 import {
@@ -496,7 +497,34 @@ function ledClass(color) {
 }
 
 /* actuals for one user id (own activity only) */
-function actualsForId(userId, companies, deals, mk) {
+/* ─── WHY THREE OF THESE METRICS USED TO BE PERMANENTLY ZERO ───────────────
+   Meetings held, RFQs raised and Quotes sent counted STAGE MOVES into
+   first_meeting / physical_meeting / rfq / quote_lld. No line of this
+   codebase has ever written those values. Every write to deals.stage is
+   "lead" (four creation sites) or "po" (two Closed-Won sites); the only
+   generic stage mover, applyMove, is reachable only with to: "lost", which
+   leaves stage untouched. So the three counters read 0 for every salesperson
+   on every day — which also dragged kpiPace down and fired the "behind
+   target" alarm at < 0.6 against targets that could not be met.
+
+   They now count the acts themselves, from records the team genuinely
+   creates:
+
+     meetings  org_activities rows of kind meeting or visit, dated by
+               occurred_at (when it happened, not when it was typed).
+     rfqs      rfq_links raised — the client-facing requirement link.
+     quotes    those rfq_links whose `offer` includes an entry of kind
+               "quote", i.e. we put a price in front of the client.
+
+   A link that both gathers a requirement and carries a quote counts once in
+   each. That is two different acts recorded on one row, not double counting:
+   these are counts of activity, never sums of money.
+
+   Attribution stays as it was — the person who DID the thing (author_id,
+   created_by, h.by), not the deal owner — so the change is to the source of
+   each number, not to whose column it lands in. POs and revenue are
+   untouched: they already counted a real event.                           */
+function actualsForId(userId, companies, deals, mk, touches, rfqLinks) {
   const inM = (iso) => iso && iso.slice(0, 7) === mk;
   const myCompanies = companies.filter((c) => c.accountOwner === userId);
   const a = { companies: 0, meetings: 0, rfqs: 0, quotes: 0, pos: 0, revenue: 0, completeness: 0 };
@@ -504,12 +532,10 @@ function actualsForId(userId, companies, deals, mk) {
   deals.forEach((d) => {
     (d.history || []).forEach((h) => {
       if (h.by !== userId || !inM(h.at)) return;
-      if (h.to === "first_meeting" || h.to === "physical_meeting") a.meetings++;
-      if (h.to === "rfq") a.rfqs++;
-      if (h.to === "quote_lld") a.quotes++;
       if (h.to === "po") { a.pos++; a.revenue += Number(d.value || 0); }
     });
   });
+  Object.assign(a, activityActuals(userId, touches, rfqLinks, mk));
   a.completeness = myCompanies.length
     ? Math.round(myCompanies.reduce((s, c) => s + completeness(c), 0) / myCompanies.length)
     : 0;
@@ -524,25 +550,25 @@ function teamOf(user, users) {
 }
 
 /* aggregated actuals: dept head = sum of own + team agents */
-function actualsForUser(user, users, companies, deals, mk) {
+function actualsForUser(user, users, companies, deals, mk, touches, rfqLinks) {
   if (!user) return null;
   if (user.role === "dept_head") {
     const ids = [user.id, ...teamOf(user, users).map((u) => u.id)];
-    const list = ids.map((id) => actualsForId(id, companies, deals, mk));
+    const list = ids.map((id) => actualsForId(id, companies, deals, mk, touches, rfqLinks));
     const sum = { companies: 0, meetings: 0, rfqs: 0, quotes: 0, pos: 0, revenue: 0, completeness: 0 };
     list.forEach((a) => KPI_METRICS.forEach((m) => { sum[m.key] += a[m.key]; }));
     const owned = companies.filter((c) => ids.includes(c.accountOwner));
     sum.completeness = owned.length ? Math.round(owned.reduce((s, c) => s + completeness(c), 0) / owned.length) : 0;
     return sum;
   }
-  return actualsForId(user.id, companies, deals, mk);
+  return actualsForId(user.id, companies, deals, mk, touches, rfqLinks);
 }
 
-function kpiPace(user, users, companies, deals, kpis) {
+function kpiPace(user, users, companies, deals, kpis, touches, rfqLinks) {
   const t = kpis[user.id];
   if (!t) return null;
   const mk = monthKey();
-  const a = actualsForUser(user, users, companies, deals, mk);
+  const a = actualsForUser(user, users, companies, deals, mk, touches, rfqLinks);
   const now = new Date();
   const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
   const frac = Math.max(0.05, now.getDate() / dim);
@@ -580,8 +606,8 @@ function disciplineScore(userId, worklogs) {
 
 function healthOf(user, data) {
   if (!user || user.role === "admin" || user.role === "finance") return null;
-  const { users, companies, deals, kpis, trainings, worklogs } = data;
-  const k = kpiPace(user, users, companies, deals, kpis);
+  const { users, companies, deals, kpis, trainings, worklogs, touches, rfq } = data;
+  const k = kpiPace(user, users, companies, deals, kpis, touches, rfq);
   const t = trainingScore(user.id, trainings).score;
   const d = disciplineScore(user.id, worklogs).score;
   const kk = k == null ? 0.7 : k; // no targets set yet: neutral-ish
@@ -590,7 +616,7 @@ function healthOf(user, data) {
 
 function fixNowItems(user, data) {
   if (!user) return [];
-  const { users, companies, deals, kpis, trainings, worklogs } = data;
+  const { users, companies, deals, kpis, trainings, worklogs, touches, rfq } = data;
   const items = [];
   const scopeIds = user.role === "dept_head" ? [user.id, ...teamOf(user, users).map((u) => u.id)] : [user.id];
   companies.filter((c) => scopeIds.includes(c.accountOwner) && completeness(c) < 70).forEach((c) => {
@@ -610,7 +636,7 @@ function fixNowItems(user, data) {
     const t = kpis[user.id];
     if (t) {
       const mk = monthKey();
-      const a = actualsForUser(user, users, companies, deals, mk);
+      const a = actualsForUser(user, users, companies, deals, mk, touches, rfq);
       const now = new Date();
       const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
       const frac = Math.max(0.05, now.getDate() / dim);
@@ -773,6 +799,11 @@ export default function App() {
   const [questionSets, setQuestionSets] = useState({});
   const [requests, setRequests] = useState([]);
   const [rfq, setRfq] = useState([]);
+  /* The client touch log, as rows. Already fetched by loadWorkspace and
+     previously discarded — see the note on `touches` there. Read-only here:
+     touches are written per-company through saveTouch, never as a whole
+     array, so there is deliberately no saveTouches. */
+  const [touches, setTouches] = useState([]);
   const [corePeople, setCorePeople] = useState([]);
   const [contacts, setContacts] = useState([]);   // core.contacts — a client's people
 
@@ -867,6 +898,7 @@ export default function App() {
         setTasks(ws.tasks || []); setLlds(ws.llds || []);
         setQuestionSets(ws.questionSets || {}); setRequests(ws.requests || []);
         setRfq(ws.rfq || []);
+        setTouches(ws.touches || []);
         setCorePeople(ws.corePeople || []);
         setContacts(ws.contacts || []);
         setMemoryText(memoryTextFrom(ws.memory || []));
@@ -965,7 +997,7 @@ export default function App() {
   };
 
   const me = (authEmail && users.find((u) => (u.email || "").toLowerCase() === authEmail && u.active !== false)) || null;
-  const data = { users, companies, deals, kpis, trainings, worklogs, knowledge, expenses, gates, scrums, memory, tasks, llds, questionSets, requests, rfq, setRfq, refreshRfq, rfqCheckedAt, corePeople, contacts, setContacts };
+  const data = { users, companies, deals, kpis, trainings, worklogs, knowledge, expenses, gates, scrums, memory, tasks, llds, questionSets, requests, rfq, setRfq, touches, refreshRfq, rfqCheckedAt, corePeople, contacts, setContacts };
   const myHealth = useMemo(() => healthOf(me, data), [me, users, companies, deals, kpis, trainings, worklogs]);
   const fixNow = useMemo(() => (me ? fixNowItems(me, data) : []), [me, users, companies, deals, kpis, trainings, worklogs]);
 
@@ -5094,7 +5126,7 @@ function PerformanceView({ me, data, saveKpis, saveTrainings, saveWorklogs, fixN
 }
 
 function TeamTable({ me, data, team, onPick }) {
-  const { users, companies, deals, kpis, trainings, worklogs } = data;
+  const { users, companies, deals, kpis, trainings, worklogs, touches, rfq } = data;
   return (
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden mb-4">
       <div className="px-4 py-2 border-b border-slate-200 flex items-center gap-2">
@@ -5117,7 +5149,7 @@ function TeamTable({ me, data, team, onPick }) {
             {team.map((u) => {
               const h = healthOf(u, data);
               const hc = healthColor(h);
-              const pace = kpiPace(u, users, companies, deals, kpis);
+              const pace = kpiPace(u, users, companies, deals, kpis, touches, rfq);
               const missed = disciplineScore(u.id, worklogs).missed.length;
               const od = trainingScore(u.id, trainings).overdue.length;
               return (
@@ -5139,18 +5171,18 @@ function TeamTable({ me, data, team, onPick }) {
 }
 
 function KpiTab({ me, viewUser, data, saveKpis, goFix }) {
-  const { users, companies, deals, kpis } = data;
+  const { users, companies, deals, kpis, touches, rfq } = data;
   const [editTargets, setEditTargets] = useState(false);
   if (viewUser.role === "admin" || viewUser.role === "finance") {
     return <Empty icon={TrendingUp} title="No KPI targets for this role" sub="Pick a team member above to review their numbers." />;
   }
   const t = kpis[viewUser.id];
   const mk = monthKey();
-  const a = actualsForUser(viewUser, users, companies, deals, mk);
+  const a = actualsForUser(viewUser, users, companies, deals, mk, touches, rfq);
   const now = new Date();
   const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
   const frac = Math.max(0.05, now.getDate() / dim);
-  const pace = kpiPace(viewUser, users, companies, deals, kpis);
+  const pace = kpiPace(viewUser, users, companies, deals, kpis, touches, rfq);
   const alarm = pace != null && pace < 0.6;
   const items = fixNowItems(viewUser, data);
   const setterAllowed = canSetTargets(me, viewUser);
