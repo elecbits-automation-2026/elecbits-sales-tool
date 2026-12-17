@@ -2480,10 +2480,30 @@ const tempSystem = (deal, comp, evidence, contacts) => [
   "THE CRITERIA:\n" + TEMP_CRITERIA,
   dealIdentity(deal, comp, contacts),
   "DEAL: " + (deal.did || "") + " · " + (comp ? comp.name : "unlinked") + " · stage " + stageName(deal.stage) + " · value ₹" + (deal.value || 0),
-  "CURRENT READING: " + (deal.temperature || "cold") + (deal.temperatureWhy ? " (" + deal.temperatureWhy + ")" : ""),
+  /* How long it has sat where it is. Without this the model cannot tell a
+     reading set yesterday from one set three months ago, and a deal that was
+     warm when someone last pressed the button stays warm for as long as
+     nobody presses it again. */
+  "CURRENT READING: " + (deal.temperature || "cold")
+    + (deal.temperatureAt ? " · set " + fmtDate(deal.temperatureAt) + ", " + daysBetween(deal.temperatureAt, nowTS()) + " days ago" : " · never assessed")
+    + (deal.temperatureWhy ? " (" + deal.temperatureWhy + ")" : "") + ". Today is " + localISO() + ".",
   "THE EVIDENCE (recent touches, tasks, commitments — newest first):\n" + (evidence || "(nothing on record)"),
-  "Judge ONLY from the evidence. No evidence of client response = cold, however busy our side looks. If the evidence is too thin to move the reading, keep it and say why.",
-  "Reply with ONLY: TEMP_JSON {\"temperature\":\"cold|warm|rfq|hot\",\"why\":\"one sentence naming the evidence that decides it\",\"changed\":true}",
+  /* ─── WHY THIS LIST EXISTS ───────────────────────────────────────────────
+     The criteria above are definitions; this is how to apply them. A deal
+     with an RFQ on file and a PO being chased was reading `warm` for months,
+     because the prompt's only instruction about movement was "if the evidence
+     is too thin to move the reading, keep it" — which is a thumb on the scale
+     for never moving. The signals that decide a phase are named here
+     explicitly, and so is the rule that quiet is not a demotion: a PO you are
+     waiting on is the hottest a deal gets, however long the wait.          */
+  "WHAT DECIDES IT — read these signals literally, wherever they appear (a logged touch, an open task's wording, the project context):\n"
+    + "• A PO discussed, awaited, promised, chased, or about to land; commercials or pricing being negotiated; the client's internal approval in motion ⇒ hot.\n"
+    + "• An RFQ sent to them, received from them, being filled in, or submitted; the requirement being gathered formally ⇒ at least rfq.\n"
+    + "• Neither of those, but the client is answering with questions, specs, named people or dates ⇒ warm.\n"
+    + "• Nothing from the client on record ⇒ cold, however busy our side looks.\n"
+    + "Take the HIGHEST signal the evidence supports, not the average of them. A deal does NOT cool because things have gone quiet — only new evidence that the client has backed off moves a reading down, and a long wait for a promised PO is still hot.",
+  "Judge ONLY from the evidence; never invent a signal that is not written there. If nothing in the evidence supports a different reading, keep the current one and say why.",
+  "Reply with ONLY this one line, nothing before or after it: TEMP_JSON {\"temperature\":\"cold|warm|rfq|hot\",\"why\":\"one sentence naming the evidence that decides it\",\"changed\":true}",
 ].join("\n");
 
 const planSystem = (deal, comp, req, evidence) => [
@@ -4024,13 +4044,36 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
   })();
 
 
+  /* ─── ASKING FOR THE READING, AND GETTING ONE BACK ───────────────────────
+     Two things used to sink this quietly. The reply had 400 tokens to come
+     back in, while the prompt it answers now carries 25 touches and up to
+     6000 characters of project context — and a reply cut off mid-JSON parses
+     as nothing at all, indistinguishable from no reply. And a 20-second
+     ceiling on a prompt that size reads to the user as a dead button.
+     1200 tokens, 45 seconds, and one leaner retry that shows the model its
+     own unparseable answer before giving up.                              */
+  const judgeTemp = async () => {
+    const ask = (convo) => withTimeout(askClaude(
+      tempSystem(d, comp, dealEvidence(d, comp, tasks, touches, commits, deals), data.contacts),
+      convo, { maxTokens: 1200 }), 45000);
+    const first = [{ role: "user", content: "Judge the temperature now." }];
+    let reply = await ask(first);
+    let v = extractMarkedJSON(reply, "TEMP_JSON");
+    if (!v) {
+      v = extractMarkedJSON(await ask([...first,
+        { role: "assistant", content: String(reply).slice(0, 2000) },
+        { role: "user", content: "That did not parse. Reply with the single TEMP_JSON line and nothing else." },
+      ]), "TEMP_JSON");
+    }
+    if (!v) throw new Error("The AI answered, but not in a form the tool could read. Try once more.");
+    if (!PH_SET.includes(v.temperature)) throw new Error("The AI named a phase that does not exist (“" + String(v.temperature || "").slice(0, 24) + "”). Try once more.");
+    return v;
+  };
+
   const reassess = async () => {
     setBusyTemp(true); setErr("");
     try {
-      const reply = await withTimeout(askClaude(tempSystem(d, comp, dealEvidence(d, comp, tasks, touches, commits, deals), data.contacts),
-        [{ role: "user", content: "Judge the temperature now." }], { maxTokens: 400 }), 20000);
-      const v = extractMarkedJSON(reply, "TEMP_JSON");
-      if (!v || !["cold", "warm", "rfq", "hot"].includes(v.temperature)) throw new Error("unparseable");
+      const v = await judgeTemp();
       if (v.temperature !== d.temperature) {
         setTemperature(d.id, { from: d.temperature, to: v.temperature, why: v.why || "", decided: "ai", by: me.id });
         patchDeal({ temperature: v.temperature, temperatureAt: nowTS(), temperatureWhy: v.why || "",
@@ -4038,7 +4081,16 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
       } else {
         patchDeal({ temperatureAt: nowTS(), temperatureWhy: v.why || d.temperatureWhy });
       }
-    } catch (e) { setErr("Could not judge the temperature — try again."); }
+    } catch (e) {
+      /* One message for every cause used to mean the button told nobody
+         anything: a timeout, an expired API key, a reply cut off mid-JSON and
+         a phase name that does not exist all read as "try again", and only
+         one of those gets better by trying again. Each says what it is now. */
+      const m = String((e && e.message) || "");
+      setErr(m === "timeout" ? "The AI took too long to answer (over 45 seconds). Try again."
+        : m.startsWith("AI request failed") ? "The AI service refused the request — " + m.replace(/^AI request failed \(|\)$/g, "") + ". This will keep failing until it is fixed; tell an admin."
+        : m || "Could not judge the temperature — try again.");
+    }
     setBusyTemp(false);
   };
 
