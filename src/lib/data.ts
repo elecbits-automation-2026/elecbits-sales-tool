@@ -1232,9 +1232,16 @@ export async function loadRecentTouches(limit = 150): Promise<any[]> {
    KPI until a full browser reload, and a dept head saw the stale figure for
    every agent on the team. This is what refreshes it in place. */
 export async function loadAllTouches(): Promise<any[]> {
+  /* Deliberately the SAME shape loadWorkspace produces: same note filter, same
+     ordering key, same direction. They are two producers of one piece of
+     state (`touches` in App), and when they disagreed the first touch anybody
+     logged swapped one population for the other — every KPI figure stepping
+     with no visible cause. Ordered by `at`, oldest-first, like the workspace
+     copy; `occurred_at` is what a REPORT buckets by, but `at` is what the row
+     cap must cut on, or a back-dated entry would evict a newer one. */
   const { data } = await tbl(supabase, "org_activities").select("*")
-    .neq("kind", "note").order("occurred_at", { ascending: false }).limit(LOG_CEILING);
-  return (data || []).map(touchOut);
+    .order("at", { ascending: false }).limit(LOG_CEILING);
+  return (data || []).filter((a: any) => a && a.kind !== "note").map(touchOut).reverse();
 }
 
 export async function saveTouch(t: any): Promise<string | null> {

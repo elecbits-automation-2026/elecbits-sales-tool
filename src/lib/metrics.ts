@@ -238,28 +238,27 @@ const lastMoveTo = (d: Deal, to: string): string => {
  * the same breath as the win is (src/App.tsx:2914). LAST such row, not first:
  * a deal moved out of po and back in again was won on the later date.
  */
-export const wonAt = (d: Deal): string => {
-  if (!isWon(d)) return "";
-  /* A1b. lastMoveTo is the right answer when the move row is there. It is not
-     always there: deal_moves is read unbounded, a win imported before the log
-     existed has no row at all, and a deal whose history was trimmed has lost
-     it. Returning "" then dropped the deal out of every dated figure — booked
-     revenue, orders received, conversion — while the board still showed it
-     Closed-Won, so the dashboard contradicted the board and said nothing.
+export const wonAt = (d: Deal): string => (isWon(d) ? day(lastMoveTo(d, "po")) : "");
 
-     updated_at is a POOR win date (any later edit bumps it) but it is a real
-     date, and counting the win on roughly the right day beats not counting it
-     at all. wonAtIsExact() lets a caller tell the two apart. */
-  /* day() on both branches. lastMoveTo hands back the raw timestamp, so
-     before this one branch returned "2026-12-05T10:00:00+05:30" and the other
-     "2026-12-10" — callers that compared the two lexically, or sliced them,
-     were comparing different things. Every date in this file is a local
-     calendar day; these are no exception. */
-  return day(lastMoveTo(d, "po")) || day(d.updatedAt) || "";
-};
+/* A1b, SECOND PASS. The first attempt at this fell back to updated_at when the
+   move row was missing, so that a win would not vanish from the booked totals.
+   That was the wrong trade and the review was right to call it: updated_at is
+   bumped by ANY later edit, so a deal won in March and edited in December was
+   being booked as a December win — in the wrong month, the wrong quarter and
+   the wrong financial year, with nothing on screen saying the date was a
+   guess. A missing number is a visible gap; a confident wrong one is not.
+   For revenue, the gap is the safer failure, and it is the one this file's
+   own rules already choose everywhere else.
 
-/** Whether wonAt() came from the move log or from the updated_at fallback. */
-export const wonAtIsExact = (d: Deal): boolean => !!(isWon(d) && lastMoveTo(d, "po"));
+   So wonAt is exact or nothing. What changed instead is that the omission is
+   now DISCLOSED rather than silent: undatedWins() hands the UI the deals it
+   could not date, and the card says how many it left out. */
+
+/** Won deals that carry no "po" move row, so they cannot be dated and are
+    therefore absent from every windowed figure. The UI says how many. */
+export const undatedWins = (deals: Deal[]): Deal[] =>
+  (deals || []).filter((d) => isWon(d) && !wonAt(d));
+
 
 /** When a deal was lost. The only lost timestamp in the system — marking a
     deal lost writes no temperature_moves row at all. */
@@ -279,10 +278,9 @@ export function leadAt(d: Deal): string {
   return day(d && d.createdAt) || "";
 }
 
-/** Days from creation to win. null for anything not won — never 0, which
-    would read as "closed same day". Since wonAt falls back to updated_at for
-    a win whose move row is gone, a cycle computed from that fallback is
-    approximate; wonAtIsExact says which it is. */
+/** Days from creation to win. null for anything not won, and null for a win
+    that carries no move row — rather than a cycle measured from a date that
+    is not the win date. undatedWins() counts those. */
 export function cycleDays(d: Deal): number | null {
   const w = wonAt(d), l = leadAt(d);
   if (!w || !l) return null;

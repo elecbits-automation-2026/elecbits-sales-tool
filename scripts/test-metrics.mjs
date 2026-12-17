@@ -17,7 +17,7 @@ import {
   cycleDays, ageDays, pipelineValue, wonValue, quotationValue, invoicedValue,
   funnel, stageConversion, ageing, expectedClosures, lostDeals,
   perPerson, conversionRate, targetFor, attainment, activityActuals,
-  wonAtIsExact,
+  undatedWins,
 } from "../src/lib/metrics.ts";
 
 let pass = 0, fail = 0;
@@ -412,23 +412,31 @@ const TODAY = "2026-12-17";
   check("B2: every open deal is in exactly one bucket",
     c.overdue.count + c.d30.count + c.d60.count + c.d90.count + c.undated.count === 4, "ok");
 
-  /* A1b — a won deal whose move row is missing must not vanish from the
-     booked figures. It used to return "" and drop out of every dated total
-     while the pipeline board still showed it Closed-Won. */
+  /* A1b — a won deal whose move row is missing cannot be dated. It is left
+     OUT of the windowed figures rather than dated from updated_at, and the
+     omission is disclosed instead of being silent. The first attempt at this
+     fix did fall back to updated_at; that booked a March win as a December
+     one, which is worse than not counting it. */
   const noRow = { id: "w1", stage: "po", value: 500000, history: [], updatedAt: "2026-12-10T09:00:00+05:30" };
-  check("A1b: a win with no move row still has a date",
-    wonAt(noRow) === "2026-12-10", wonAt(noRow));
-  check("A1b: …so it is still counted in the period's booked value",
-    wonValue([noRow], "2026-12-01", "2026-12-31") === 500000, wonValue([noRow], "2026-12-01", "2026-12-31"));
-  check("A1b: and it is flagged as an approximate date, not an exact one",
-    wonAtIsExact(noRow) === false, "ok");
+  check("A1b: a win with no move row has NO win date — never updated_at",
+    wonAt(noRow) === "", wonAt(noRow));
+  check("A1b: so it is not booked into the month it was last edited in",
+    wonValue([noRow], "2026-12-01", "2026-12-31") === 0, wonValue([noRow], "2026-12-01", "2026-12-31"));
+  check("A1b: and it is not booked into any other window either",
+    wonValue([noRow], "2020-01-01", "2030-12-31") === 0, "ok");
+  check("A1b: but it IS disclosed, so the card can say what it left out",
+    undatedWins([noRow]).length === 1 && undatedWins([noRow])[0].id === "w1", undatedWins([noRow]));
+  check("A1b: its cycle time is null, not a number measured from the wrong date",
+    cycleDays(noRow) === null, cycleDays(noRow));
   const withRow = { id: "w2", stage: "po", value: 1, history: [{ to: "po", at: "2026-12-05T10:00:00+05:30" }], updatedAt: "2026-12-16T10:00:00+05:30" };
-  check("A1b: when the move row IS there it still wins over updated_at",
-    wonAt(withRow) === "2026-12-05" && wonAtIsExact(withRow) === true, wonAt(withRow));
-  check("A1b: a deal that is not won has no win date either way",
-    wonAt({ id: "o", stage: "lead", updatedAt: "2026-12-10T09:00:00+05:30" }) === "", "ok");
-  check("A1b: a lost deal that once reached po is not resurrected",
-    wonAt({ id: "l", stage: "po", lost: true, updatedAt: "2026-12-10T09:00:00+05:30" }) === "", "ok");
+  check("A1b: a win WITH a move row is dated by the move, not by updated_at",
+    wonAt(withRow) === "2026-12-05", wonAt(withRow));
+  check("A1b: …and is not reported as undated",
+    undatedWins([withRow]).length === 0, "ok");
+  check("A1b: an open deal is never an undated win",
+    undatedWins([{ id: "o", stage: "lead", updatedAt: "2026-12-10T09:00:00+05:30" }]).length === 0, "ok");
+  check("A1b: a lost deal that once reached po is not an undated win either",
+    undatedWins([{ id: "l", stage: "po", lost: true }]).length === 0, "ok");
 
   /* B3 — attribution is ownerId. A deal must never be credited twice. */
   const shared = { id: "d1", stage: "po", value: 1850000, ownerId: "AMIT", secondaryOwnerId: "GARVIT",

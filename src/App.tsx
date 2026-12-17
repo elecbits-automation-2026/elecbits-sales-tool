@@ -25,7 +25,7 @@ import { registerClient, registerDeal, registerPeek, registerStatus } from "./li
 import { belongsToDeal, soleDealId, matchDeal, dealContact, contactLine, nextStepState, dealSignal, onDeal, onDealAny, dealPeople, detachChildren } from "./lib/scope";
 import {
   activityActuals, ageDays, ageing, attainment, conversionRate, day, expectedClosures,
-  funnel, growth, inRange, isOpen, isWon, leadAt, lostAt, lostDeals, perPerson,
+  funnel, growth, inRange, isOpen, isWon, leadAt, lostAt, lostDeals, perPerson, todayIST, undatedWins,
   periodOf, phaseOfDeal, pipelineValue, prevPeriod, stageConversion, targetFor,
   wonAt, wonValue,
 } from "./lib/metrics";
@@ -810,9 +810,22 @@ export default function App() {
      array, so there is deliberately no saveTouches. */
   const [touches, setTouches] = useState([]);
   /* A2. The touch log feeds the Performance module's "Meetings held", so it
-     cannot be a sign-in snapshot. Anything that writes a touch calls this. */
+     cannot be a sign-in snapshot. Anything that WRITES a touch calls this —
+     not anything that merely opens a screen: it is a full-table read, and
+     hanging it off a tab open meant re-fetching the whole activity log every
+     time somebody clicked through a company.
+
+     The sequence guard is not theoretical. Log a touch and immediately log a
+     second: two fetches are in flight, and if the first lands last it
+     reinstates a list without the second touch in it — the row disappears
+     from the KPI until the next reload. Only the newest response may win. */
+  const touchSeq = useRef(0);
   const refreshTouches = useCallback(async () => {
-    try { setTouches(await loadAllTouches()); } catch (e) { /* keep what we have */ }
+    const mine = ++touchSeq.current;
+    try {
+      const fresh = await loadAllTouches();
+      if (mine === touchSeq.current) setTouches(fresh);
+    } catch (e) { /* keep what we have */ }
   }, []);
   const [corePeople, setCorePeople] = useState([]);
   const [contacts, setContacts] = useState([]);   // core.contacts — a client's people
@@ -4809,9 +4822,15 @@ export function DashboardView({ me, data, openCompany, openDeal, openTasks }) {
     [deals, scopeIds, rosterIds, f.scope]);
   const visibleCompanies = useMemo(() => {
     const ids = new Set(visible.map((d) => d.companyId));
+    /* Keep whatever is CURRENTLY selected in the list even if it no longer
+       qualifies. A <select> whose value is absent from its options renders
+       blank while the filter is still applied, so the screen would show a
+       filtered, apparently-unfiltered view — and the only way back is to
+       guess which option to pick. */
+    if (f.company) ids.add(f.company);
     return companies.filter((c) => c && ids.has(c.id))
       .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
-  }, [companies, visible]);
+  }, [companies, visible, f.company]);
 
   const scoped = useMemo(() => {
     const byIndustry = f.industry
@@ -4856,9 +4875,11 @@ export function DashboardView({ me, data, openCompany, openDeal, openTasks }) {
 
   /* Same reasoning as the company list: offer the industries this reader can
      actually reach, not every industry in the database. */
-  const industries = useMemo(
-    () => Array.from(new Set(visibleCompanies.map((c) => c.industry).filter(Boolean))).sort(),
-    [visibleCompanies]);
+  const industries = useMemo(() => {
+    const set = new Set(visibleCompanies.map((c) => c.industry).filter(Boolean));
+    if (f.industry) set.add(f.industry);          // same reason as above
+    return Array.from(set).sort();
+  }, [visibleCompanies, f.industry]);
 
   const TABS = [
     ["overview", "Sales overview", Gauge],
@@ -4867,7 +4888,7 @@ export function DashboardView({ me, data, openCompany, openDeal, openTasks }) {
     ["team", "Team performance", Users],
   ];
 
-  const shared = { me, data: { ...data, targetsByPeriod: periodTargets }, f, period, prev, scoped, scopeIds, duesByDeal, show, nameOf, compOf, commits, sessions, openCompany, openDeal, openTasks, reloadTargets };
+  const shared = { me, data: { ...data, targetsByPeriod: periodTargets }, f, period, prev, scoped, visible, scopeIds, duesByDeal, show, nameOf, compOf, commits, sessions, openCompany, openDeal, openTasks, reloadTargets };
 
   return (
     <div>
@@ -5009,11 +5030,17 @@ function DashOverview({ me, data, period, prev, scoped, scopeIds, duesByDeal, sh
   const { users, kpis, tasks, deals, rfq, companies } = data;
 
   const wonNow = scoped.filter((d) => isWon(d) && inRange(wonAt(d), period.from, period.to));
+  /* Won, but carrying no PO move row, so there is no date to place them by.
+     They are excluded from every windowed figure — and SAID to be, rather
+     than silently dropped as they were before. */
+  const undated = undatedWins(scoped);
   const wonBefore = scoped.filter((d) => isWon(d) && inRange(wonAt(d), prev.from, prev.to));
   const lostNow = lostDeals(scoped, period.from, period.to);
   const leadsNow = scoped.filter((d) => inRange(leadAt(d), period.from, period.to));
   const leadsBefore = scoped.filter((d) => inRange(leadAt(d), prev.from, prev.to));
-  const open = scoped.filter(isOpen);
+  /* Memoised so the two memos below actually memoise: `open` was a fresh
+     array on every render, which made it a dependency that always changed. */
+  const open = useMemo(() => scoped.filter(isOpen), [scoped]);
   const booked = wonValue(scoped, period.from, period.to);
   const bookedBefore = wonValue(scoped, prev.from, prev.to);
   const conv = conversionRate(scoped, period.from, period.to);
@@ -5072,11 +5099,16 @@ function DashOverview({ me, data, period, prev, scoped, scopeIds, duesByDeal, sh
        cards — silently rendered "no earlier scrum on record for you" for
        everyone, forever. Caught in the browser, not by a test: the suite
        never touched a scrum session. */
-    const mine = (sessions || []).filter((s) => s && s.personId === me.id && s.date && s.date < todayStr());
+    const mine = (sessions || []).filter((s) => s && s.personId === me.id && s.date && s.date < todayIST());
     const last = mine.sort((a, b) => (a.date < b.date ? 1 : -1))[0];
     return last ? last.date : "";
   }, [sessions, me.id]);
 
+  /* One "today" on this screen. The metric engine dates everything by the IST
+     business day (metrics.ts, B7); these comparisons were using the browser's
+     day, so for a reader outside India the overdue tests and the engine's
+     windows could disagree by one day on the same card. */
+  const today = todayIST();
   const dealIds = useMemo(() => new Set(scoped.map((d) => d.id)), [scoped]);
   /* B6. These two sit under "since your scrum on <date>" and were filtered by
      DEAL SCOPE, not by assignee — so an admin reading the default Everyone
@@ -5089,9 +5121,19 @@ function DashOverview({ me, data, period, prev, scoped, scopeIds, duesByDeal, sh
     && (!t.dealId || dealIds.has(t.dealId))
     && (t.assignee === me.id || (!t.assignee && t.author === me.id))), [tasks, dealIds, me.id]);
   const doneSince = sinceScrum ? myTasks.filter((t) => t.status === "done" && day(t.doneAt) > sinceScrum) : [];
-  const missedSince = sinceScrum ? myTasks.filter((t) => t.status !== "done" && t.due && t.due >= sinceScrum && t.due < todayStr()) : [];
-  const openCommits = (commits || []).filter((c) => c && c.status === "open");
-  const overdueCommits = openCommits.filter((c) => c.due && c.due < todayStr());
+  const missedSince = sinceScrum ? myTasks.filter((t) => t.status !== "done" && t.due && t.due >= sinceScrum && t.due < today) : [];
+  /* The same correction as B6, which stopped one card short. "Overdue
+     commitments" sits under the same "since your scrum" heading and was
+     counting every open promise in the organisation — loadCommitments is
+     called with no org id, so `commits` is the whole table. Scoped two ways
+     now: to the reader where a commitment names an owner, and to projects
+     they can see where it does not. An admin on the Everyone scope still
+     sees everything, because everything is in their scope. */
+  const myCompanyIds = useMemo(() => new Set(scoped.map((d) => d.companyId)), [scoped]);
+  const openCommits = (commits || []).filter((c) => c && c.status === "open"
+    && (c.ownerId ? c.ownerId === me.id || scopeIds.indexOf(c.ownerId) >= 0
+                  : myCompanyIds.has(c.companyId)));
+  const overdueCommits = openCommits.filter((c) => c.due && c.due < today);
 
   /* A project nobody owns, nobody dated, or nobody committed to. The three
      are one question — "is anything actually going to happen here?" — and
@@ -5114,11 +5156,13 @@ function DashOverview({ me, data, period, prev, scoped, scopeIds, duesByDeal, sh
         </SectionTitle>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
           <Stat label="Orders received" value={wonNow.length}
-            sub={wonNow.length ? fmtINRc(booked) + " · click to see them" : "No order closed in this period"}
+            sub={(wonNow.length ? fmtINRc(booked) + " · click to see them" : "No order closed in this period")
+              + (undated.length ? " · " + undated.length + " win(s) carry no recorded date and are not counted" : "")}
             onDrill={wonNow.length ? () => show("Orders received · " + period.label, wonNow, "A deal is an order when it reaches PO. Dated by the PO move, not by when the record was last edited.") : null} />
 
           <Stat label="Total sales achieved" value={fmtINRc(booked)}
-            sub="Deal value at the time it was won. Not a PO amount — no PO value is captured as a number." />
+            sub="Deal value at the time it was won. Not a PO amount — no PO value is captured as a number."
+            hint={undated.length ? undated.length + " won project(s) have no PO move recorded, so they cannot be placed in any period and are excluded here. They are usually projects imported with their history, or won before the move log existed." : ""} />
 
           <Stat label="Target vs achievement"
             value={fmtINRc(booked)} of={revTarget ? fmtINRc(revTarget) : "—"}
@@ -5253,7 +5297,7 @@ function DashFunnel({ data, period, scoped, duesByDeal, show, nameOf, compOf, op
   const maxAge = Math.max(1, ...age.map((b) => b.count));
   const closures = expectedClosures(scoped, duesByDeal, undefined);
   const lost = lostDeals(scoped, period.from, period.to);
-  const open = scoped.filter(isOpen);
+  const open = useMemo(() => scoped.filter(isOpen), [scoped]);
   const stale = open.filter((d) => ageDays(d) >= STALE_RED);
   const byId = (ids) => scoped.filter((d) => ids.includes(d.id));
 
@@ -5432,6 +5476,10 @@ function DashQuotes({ data, period, scoped, duesByDeal, show, compOf, nameOf, op
   const awaiting = links.filter((l) => l.status === "created" || l.status === "opened");
 
   const wonNow = scoped.filter((d) => isWon(d) && inRange(wonAt(d), period.from, period.to));
+  /* Won, but carrying no PO move row, so there is no date to place them by.
+     They are excluded from every windowed figure — and SAID to be, rather
+     than silently dropped as they were before. */
+  const undated = undatedWins(scoped);
   const booked = wonValue(scoped, period.from, period.to);
   const closures = expectedClosures(scoped, duesByDeal, undefined);
   const byId = (ids) => scoped.filter((d) => ids.includes(d.id));
@@ -5495,7 +5543,8 @@ function DashQuotes({ data, period, scoped, duesByDeal, show, compOf, nameOf, op
         <SectionTitle>Orders</SectionTitle>
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <Stat label="Confirmed orders" value={wonNow.length}
-            sub={wonNow.length ? "Reached PO in this period" : "None in this period"}
+            sub={(wonNow.length ? "Reached PO in this period" : "None in this period")
+              + (undated.length ? " · " + undated.length + " undated win(s) excluded" : "")}
             onDrill={wonNow.length ? () => show("Confirmed orders · " + period.label, wonNow, "Projects that reached PO, dated by that move.") : null} />
           <Stat label="Order value" value={fmtINRc(booked)}
             sub="Deal value at the win. The PO's own amount is prose, not a number." />
@@ -5644,7 +5693,7 @@ function PeriodTargetModal({ team, period, current, standing, onClose, onSaved }
   );
 }
 
-function DashTeam({ me, data, period, prev, scoped, scopeIds, show, nameOf, compOf, commits, sessions, openDeal, reloadTargets }) {
+function DashTeam({ me, data, period, prev, scoped, visible, scopeIds, show, nameOf, compOf, commits, sessions, openDeal, reloadTargets }) {
   const { users, kpis, touches, rfq } = data;
   const [setTargets, setSetTargets] = useState(false);
 
@@ -5658,7 +5707,19 @@ function DashTeam({ me, data, period, prev, scoped, scopeIds, show, nameOf, comp
      exactly those people. */
   const settable = useMemo(() => team.filter((u) => canSetTargets(me, u)), [team, me.role, me.dept]);
 
-  const rows = useMemo(() => perPerson(scoped, ids, period.from, period.to), [scoped, ids.join(","), period.key]);
+  /* "Supporting" is counted off the VISIBILITY set, not the filtered one.
+     B3 rightly narrowed the salesperson filter to the owner, so that money is
+     never credited twice — but `scoped` is also what builds this table, and
+     with the filter on a person, no deal they merely SUPPORT survives it.
+     Their supporting count then read 0 on the one view that had singled them
+     out, while reading 3 with no filter. The owned figures follow the filter;
+     the support figure follows what exists. */
+  const rows = useMemo(() => {
+    const r = perPerson(scoped, ids, period.from, period.to);
+    const all = perPerson(visible || scoped, ids, period.from, period.to);
+    for (const id of ids) if (r[id] && all[id]) r[id].supporting = all[id].supporting;
+    return r;
+  }, [scoped, visible, ids.join(","), period.key]);
   const before = useMemo(() => perPerson(scoped, ids, prev.from, prev.to), [scoped, ids.join(","), prev.key]);
 
   /* The month-bucketed activity metrics. They are monthly by construction —
@@ -5674,7 +5735,7 @@ function DashTeam({ me, data, period, prev, scoped, scopeIds, show, nameOf, comp
   const overdueByOwner = useMemo(() => {
     const out = {};
     for (const c of commits || []) {
-      if (!c || c.status !== "open" || !c.due || c.due >= todayStr()) continue;
+      if (!c || c.status !== "open" || !c.due || c.due >= todayIST()) continue;
       out[c.ownerId] = (out[c.ownerId] || 0) + 1;
     }
     return out;
@@ -9092,13 +9153,11 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
   const reload = () => {
     loadTouches(c.id).then(setTouches).catch(() => setTouches([]));
     loadCommitments(c.id).then(setCommits).catch(() => {});
-    /* A2. This screen's copy is per-company and local. The app-level log is
-       what the Performance KPI counts, so it has to move too — otherwise a
-       meeting logged here does not reach the reader's own figures until a
-       full browser reload. Every save path in this component ends in
-       reload(), so this one line covers all of them. */
-    if (data.refreshTouches) data.refreshTouches();
   };
+  /* A2. The app-level log is what the Performance KPI counts, so a touch
+     written here has to reach it. This is the WRITE path only — reload() runs
+     on every company open and a full-table read does not belong there. */
+  const reloadAll = () => { reload(); if (data.refreshTouches) data.refreshTouches(); };
   useEffect(() => { reload(); }, [c.id]);
 
   /* ── REMOVING A LOG ENTRY ───────────────────────────────────────────────
@@ -9175,7 +9234,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
           title: td.title, details: "From the client's email", due: td.due || todayStr(), source: "comms" })), ...tasks]);
       }
       setFetchMsg("Filed " + (v.touches || []).length + " email(s) on the record" + ((v.todos || []).length ? ", raised " + v.todos.length + " to-do(s)" : "") + (v.dropped ? " · " + v.dropped + " unrelated dropped." : "."));
-      reload();
+      reloadAll();
     } catch (e) { setFetchMsg("Fetch failed — try again."); }
     setFetching(false);
   };
@@ -9304,7 +9363,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
           // Never again fall through in silence.
           touch.ai = {};
           await saveTouch(touch);
-          clearComposer(); reload(); setBusy(false);
+          clearComposer(); reloadAll(); setBusy(false);
           setErr("The note is filed, but the write-up came back unreadable — press “run the write-up” on it below to try again.");
           return;
         }
@@ -9321,7 +9380,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
     }
     await saveTouch(touch);
     clearComposer();
-    reload(); setBusy(false);
+    reloadAll(); setBusy(false);
   };
 
   /* Approval. Everything the sheet still has ticked gets written, in one
@@ -9410,7 +9469,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
     } catch (e) { setErr("Some of the write-up did not save — the note itself is filed."); }
     await saveTouch(touch);
     clearComposer();
-    reload(); setBusy(false);
+    reloadAll(); setBusy(false);
   };
 
   const closeCommit = async (cm, status) => {
@@ -9467,7 +9526,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
     <Modal title="Tasks from this conversation" onClose={() => setReview(null)} wide
       footer={<>
         <Btn onClick={() => { const { touch } = review; touch.dealId = review.dealId || "";
-          saveTouch(touch).then(() => { setReview(null); clearComposer(); reload(); }); }}>
+          saveTouch(touch).then(() => { setReview(null); clearComposer(); reloadAll(); }); }}>
           Just file the note
         </Btn>
         <Btn kind="primary" disabled={!reviewOn} onClick={() => applyReview(review)}>
