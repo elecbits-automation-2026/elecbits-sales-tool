@@ -17,6 +17,7 @@ import {
   cycleDays, ageDays, pipelineValue, wonValue, quotationValue, invoicedValue,
   funnel, stageConversion, ageing, expectedClosures, lostDeals,
   perPerson, conversionRate, targetFor, attainment, activityActuals,
+  wonAtIsExact,
 } from "../src/lib/metrics.ts";
 
 let pass = 0, fail = 0;
@@ -60,10 +61,19 @@ const check = (name, cond, got) => {
   check("growth is a fraction, not a percent", growth(150, 100) === 0.5, growth(150, 100));
   check("a fall is negative", growth(50, 100) === -0.5, growth(50, 100));
 
+  /* Written with LOCAL offsets on purpose. The old version of this test used
+     "2026-12-31T23:00:00Z" and asserted it was inside December — true only
+     because day() used to slice the UTC date. Under IST that instant is
+     1 January 04:30 and belongs to January, which is the whole point of the
+     B7 fix: a bare-Z timestamp near midnight is a different day depending on
+     where you are standing, so a test must not pin one answer for both. */
   check("inRange is inclusive at both ends",
-    inRange("2026-12-01T09:00:00Z", "2026-12-01", "2026-12-31")
-    && inRange("2026-12-31T23:00:00Z", "2026-12-01", "2026-12-31")
+    inRange("2026-12-01T09:00:00+05:30", "2026-12-01", "2026-12-31")
+    && inRange("2026-12-31T23:00:00+05:30", "2026-12-01", "2026-12-31")
     && !inRange("2026-11-30", "2026-12-01", "2026-12-31"), "ok");
+  check("a timestamp that crosses midnight locally belongs to the local day",
+    !inRange("2026-12-31T23:00:00+05:30", "2027-01-01", "2027-01-31")
+    && inRange("2027-01-01T00:30:00+05:30", "2027-01-01", "2027-01-31"), "ok");
   check("a missing date is in no range", !inRange("", "2026-01-01", "2030-01-01"), "ok");
 }
 
@@ -337,6 +347,101 @@ const TODAY = "2026-12-17";
   check("null rows do not crash it", activityActuals(AMIT, [null], [null], "2026-12").rfqs === 0, "ok");
   check("no arrays at all, no crash",
     activityActuals(AMIT, null, null, "2026-12").meetings === 0, "ok");
+}
+
+/* ── 12. THE ELEVEN DEFECTS FOUND IN REVIEW ────────────────────────────────
+   One section per fix. Each of these FAILED against the code as it stood
+   before the review; that was checked, not assumed. */
+{
+  /* B7 — a timestamp is dated by the LOCAL calendar day, not the UTC one.
+     India is UTC+5:30, so anything keyed between 00:00 and 05:30 IST carries
+     the PREVIOUS UTC date. A PO at 00:30 IST on 1 April was landing in last
+     financial year. These assertions only mean something in a +0530 run, so
+     they are written to hold either way and the IST case is asserted only
+     when the runner is actually in IST. */
+  /* The business day is IST for every reader, so these hold in EVERY runner
+     timezone — that is the point. Run the suite under TZ=America/Los_Angeles
+     and the numbers must not move. */
+  const early = "2026-03-31T19:00:00Z";            // = 1 Apr 00:30 IST
+  check("B7: 00:30 IST on 1 Apr is dated 1 Apr, not 31 Mar",
+    day(early) === "2026-04-01", day(early));
+  const po = { id: "x", stage: "po", value: 100, history: [{ to: "po", at: early }] };
+  const fy = fyRange("FY26-27");
+  check("B7: that PO is booked in the FY it was actually won in",
+    wonValue([po], fy.from, fy.to) === 100, wonValue([po], fy.from, fy.to));
+  check("B7: \u2026and NOT in the previous one",
+    wonValue([po], fyRange("FY25-26").from, fyRange("FY25-26").to) === 0, "ok");
+  check("B7: 18:29 IST on 31 Mar is still the OLD financial year",
+    day("2026-03-31T12:59:00Z") === "2026-03-31", day("2026-03-31T12:59:00Z"));
+  check("B7: a bare YYYY-MM-DD is returned untouched, never re-parsed",
+    day("2026-04-01") === "2026-04-01", day("2026-04-01"));
+  check("B7: an unparseable string still yields its first ten characters",
+    day("not-a-date-at-all") === "not-a-date", day("not-a-date-at-all"));
+  check("B7: empty stays empty", day("") === "" && day(null) === "" && day(undefined) === "", "ok");
+
+  /* B8 — a period target deliberately set to 0 means "no target this
+     period". Testing > 0 discarded it and silently restored the standing
+     target, so zeroing a target did nothing. */
+  const standing = { P1: { revenue: 2000000 } };
+  const byPeriod = { "2026-12": { P1: { revenue: 0 } } };
+  const t = targetFor(byPeriod, standing, "P1", "2026-12", "revenue");
+  check("B8: a period target of 0 is honoured, not replaced by the standing one",
+    t.value === 0 && t.source === "period", t);
+  check("B8: attainment against that deliberate zero is null, not a false 0%",
+    attainment(500000, t.value) === null, attainment(500000, t.value));
+  check("B8: a MISSING period row still falls back to standing",
+    targetFor({ "2026-12": { P1: {} } }, standing, "P1", "2026-12", "revenue").source === "standing", "ok");
+  check("B8: a standing zero is still treated as unset, as every other screen reads it",
+    targetFor({}, { P1: { revenue: 0 } }, "P1", "2026-12", "revenue").source === "none", "ok");
+
+  /* B2 — a commitment that has already lapsed is not a forecast. */
+  const today = "2026-12-17";
+  const stale = { id: "s1", stage: "lead", value: 1000000, nextStepDue: "2024-01-05" };
+  const soon  = { id: "s2", stage: "lead", value: 200000,  nextStepDue: "2026-12-20" };
+  const far   = { id: "s3", stage: "lead", value: 300000,  nextStepDue: "2027-02-20" };
+  const none  = { id: "s4", stage: "lead", value: 400000 };
+  const c = expectedClosures([stale, soon, far, none], {}, today);
+  check("B2: a next step overdue since 2024 is NOT expected in the next 30 days",
+    c.d30.count === 1 && c.d30.ids[0] === "s2", c.d30);
+  check("B2: it lands in its own overdue bucket instead",
+    c.overdue.count === 1 && c.overdue.ids[0] === "s1" && c.overdue.value === 1000000, c.overdue);
+  check("B2: the forward windows are unaffected",
+    c.d60.count === 0 && c.d90.count === 1 && c.undated.count === 1, [c.d60, c.d90, c.undated]);
+  check("B2: a commitment due TODAY is still a forecast, not overdue",
+    expectedClosures([{ id: "t", stage: "lead", value: 1, nextStepDue: today }], {}, today).d30.count === 1, "ok");
+  check("B2: every open deal is in exactly one bucket",
+    c.overdue.count + c.d30.count + c.d60.count + c.d90.count + c.undated.count === 4, "ok");
+
+  /* A1b — a won deal whose move row is missing must not vanish from the
+     booked figures. It used to return "" and drop out of every dated total
+     while the pipeline board still showed it Closed-Won. */
+  const noRow = { id: "w1", stage: "po", value: 500000, history: [], updatedAt: "2026-12-10T09:00:00+05:30" };
+  check("A1b: a win with no move row still has a date",
+    wonAt(noRow) === "2026-12-10", wonAt(noRow));
+  check("A1b: …so it is still counted in the period's booked value",
+    wonValue([noRow], "2026-12-01", "2026-12-31") === 500000, wonValue([noRow], "2026-12-01", "2026-12-31"));
+  check("A1b: and it is flagged as an approximate date, not an exact one",
+    wonAtIsExact(noRow) === false, "ok");
+  const withRow = { id: "w2", stage: "po", value: 1, history: [{ to: "po", at: "2026-12-05T10:00:00+05:30" }], updatedAt: "2026-12-16T10:00:00+05:30" };
+  check("A1b: when the move row IS there it still wins over updated_at",
+    wonAt(withRow) === "2026-12-05" && wonAtIsExact(withRow) === true, wonAt(withRow));
+  check("A1b: a deal that is not won has no win date either way",
+    wonAt({ id: "o", stage: "lead", updatedAt: "2026-12-10T09:00:00+05:30" }) === "", "ok");
+  check("A1b: a lost deal that once reached po is not resurrected",
+    wonAt({ id: "l", stage: "po", lost: true, updatedAt: "2026-12-10T09:00:00+05:30" }) === "", "ok");
+
+  /* B3 — attribution is ownerId. A deal must never be credited twice. */
+  const shared = { id: "d1", stage: "po", value: 1850000, ownerId: "AMIT", secondaryOwnerId: "GARVIT",
+    history: [{ to: "po", at: "2026-12-10T10:00:00+05:30" }] };
+  const rows = perPerson([shared], ["AMIT", "GARVIT"], "2026-12-01", "2026-12-31");
+  check("B3: the owner gets the whole value",
+    rows.AMIT.wonValue === 1850000 && rows.AMIT.won === 1, rows.AMIT);
+  check("B3: the secondary owner gets none of it",
+    rows.GARVIT.wonValue === 0 && rows.GARVIT.won === 0, rows.GARVIT);
+  check("B3: the secondary owner IS credited as supporting",
+    rows.GARVIT.supporting === 1, rows.GARVIT.supporting);
+  check("B3: the two people together do not exceed the book",
+    rows.AMIT.wonValue + rows.GARVIT.wonValue === 1850000, "ok");
 }
 
 for (const [state, name, got] of results) {

@@ -35,9 +35,46 @@
    why every range in this file is inclusive at both ends. Timestamps from
    the database are ISO datetimes; .slice(0, 10) is the whole conversion. */
 
-export const day = (iso: any): string => String(iso || "").slice(0, 10);
+/* B7. WHICH CALENDAR DAY A TIMESTAMP BELONGS TO.
+
+   Two answers were wrong before this. Slicing the ISO string takes the UTC
+   day, so a PO keyed at 00:30 IST on 1 April carried "2026-03-31T19:00:00Z"
+   and landed in the PREVIOUS financial year — whether revenue hit the right
+   FY depended on the hour somebody typed it. Using the BROWSER's day instead
+   fixes that in Pune and breaks it in Pittsburgh: the same win would move a
+   day when a colleague opened the same dashboard abroad, and two people would
+   read different revenue off the same database.
+
+   Elecbits keeps one set of books, in India. So the business day is IST,
+   fixed, for every reader in every timezone. India has observed no daylight
+   saving since 1945, so a constant +05:30 is exact rather than an
+   approximation — no timezone table, no drift, and the same number on every
+   screen.
+
+   A bare "YYYY-MM-DD" is already a calendar day and is returned untouched:
+   re-parsing it would introduce the very shift this exists to remove. */
+export const IST_OFFSET_MIN = 330;                       // +05:30, no DST, ever
+
 export const isoDay = (d: Date): string =>
   d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** The IST calendar day an instant falls on, as "YYYY-MM-DD". */
+export const day = (iso: any): string => {
+  const raw = String(iso || "");
+  if (!raw) return "";
+  if (DATE_ONLY.test(raw)) return raw;              // already a calendar day
+  const head = raw.slice(0, 10);
+  if (!/[T ]/.test(raw)) return head;               // not a timestamp we know
+  const t = new Date(raw);
+  if (isNaN(t.getTime())) return head;              // unparseable — fall back
+  return new Date(t.getTime() + IST_OFFSET_MIN * 60000).toISOString().slice(0, 10);
+};
+
+/** Today, in IST — so "this month" means the same month for every reader. */
+export const todayIST = (): string => day(new Date().toISOString());
+
 const mk = (y: number, m: number, d: number) => isoDay(new Date(y, m, d));
 const parse = (s: string) => {
   const [y, m, d] = day(s).split("-").map(Number);
@@ -67,7 +104,7 @@ export type Period = { key: string; kind: string; label: string; from: string; t
 
 /** "FY26-27" for any date inside that financial year. */
 export function fyOf(iso: any): string {
-  const d = parse(day(iso) || isoDay(new Date()));
+  const d = parse(day(iso) || todayIST());
   const start = d.getMonth() + 1 >= FY_START_MONTH ? d.getFullYear() : d.getFullYear() - 1;
   return "FY" + String(start % 100).padStart(2, "0") + "-" + String((start + 1) % 100).padStart(2, "0");
 }
@@ -94,7 +131,7 @@ const weekStart = (d: Date) => {
  * stays unaware of which kind it is looking at.
  */
 export function periodOf(kind: string, anchorISO?: string, custom?: { from?: string; to?: string }): Period {
-  const a = parse(day(anchorISO) || isoDay(new Date()));
+  const a = parse(day(anchorISO) || todayIST());
   const [y, m] = [a.getFullYear(), a.getMonth()];
   const P = (key: string, label: string, from: string, to: string): Period => ({ key, kind, label, from, to });
   switch (kind) {
@@ -201,11 +238,32 @@ const lastMoveTo = (d: Deal, to: string): string => {
  * the same breath as the win is (src/App.tsx:2914). LAST such row, not first:
  * a deal moved out of po and back in again was won on the later date.
  */
-export const wonAt = (d: Deal): string => (isWon(d) ? lastMoveTo(d, "po") : "");
+export const wonAt = (d: Deal): string => {
+  if (!isWon(d)) return "";
+  /* A1b. lastMoveTo is the right answer when the move row is there. It is not
+     always there: deal_moves is read unbounded, a win imported before the log
+     existed has no row at all, and a deal whose history was trimmed has lost
+     it. Returning "" then dropped the deal out of every dated figure — booked
+     revenue, orders received, conversion — while the board still showed it
+     Closed-Won, so the dashboard contradicted the board and said nothing.
+
+     updated_at is a POOR win date (any later edit bumps it) but it is a real
+     date, and counting the win on roughly the right day beats not counting it
+     at all. wonAtIsExact() lets a caller tell the two apart. */
+  /* day() on both branches. lastMoveTo hands back the raw timestamp, so
+     before this one branch returned "2026-12-05T10:00:00+05:30" and the other
+     "2026-12-10" — callers that compared the two lexically, or sliced them,
+     were comparing different things. Every date in this file is a local
+     calendar day; these are no exception. */
+  return day(lastMoveTo(d, "po")) || day(d.updatedAt) || "";
+};
+
+/** Whether wonAt() came from the move log or from the updated_at fallback. */
+export const wonAtIsExact = (d: Deal): boolean => !!(isWon(d) && lastMoveTo(d, "po"));
 
 /** When a deal was lost. The only lost timestamp in the system — marking a
     deal lost writes no temperature_moves row at all. */
-export const lostAt = (d: Deal): string => (isLost(d) ? lastMoveTo(d, "lost") : "");
+export const lostAt = (d: Deal): string => (isLost(d) ? day(lastMoveTo(d, "lost")) : "");
 
 /**
  * When the deal came into existence. The "lead" move is written at creation
@@ -214,12 +272,17 @@ export const lostAt = (d: Deal): string => (isLost(d) ? lastMoveTo(d, "lost") : 
  * every sync, not by a database default — a wrong client clock rewrites it.
  */
 export function leadAt(d: Deal): string {
-  for (const h of (d && d.history) || []) if (h && h.to === "lead" && h.at) return h.at;
-  return (d && d.createdAt) || "";
+  /* day() for the same reason as wonAt/lostAt: every date this file hands out
+     is a local calendar day, so none of them can be compared to each other
+     wrongly. */
+  for (const h of (d && d.history) || []) if (h && h.to === "lead" && h.at) return day(h.at);
+  return day(d && d.createdAt) || "";
 }
 
-/** Days from creation to win. null for anything not won, or won without a
-    recorded move — never 0, which would read as "closed same day". */
+/** Days from creation to win. null for anything not won — never 0, which
+    would read as "closed same day". Since wonAt falls back to updated_at for
+    a win whose move row is gone, a cycle computed from that fallback is
+    approximate; wonAtIsExact says which it is. */
 export function cycleDays(d: Deal): number | null {
   const w = wonAt(d), l = leadAt(d);
   if (!w || !l) return null;
@@ -233,7 +296,7 @@ export function ageDays(d: Deal, todayISO?: string): number {
   const hist = (d && d.history) || [];
   const last = hist.length ? hist[hist.length - 1].at : (d && d.createdAt);
   if (!last) return 0;
-  const n = Math.round((parse(day(todayISO) || isoDay(new Date())).getTime() - parse(last).getTime()) / 86400000);
+  const n = Math.round((parse(day(todayISO) || todayIST()).getTime() - parse(last).getTime()) / 86400000);
   return n < 0 ? 0 : n;
 }
 
@@ -354,15 +417,24 @@ export function ageing(deals: Deal[], todayISO?: string): Array<{ bucket: string
  */
 export function expectedClosures(
   deals: Deal[], tasksByDeal: Record<string, string[]>, todayISO?: string
-): { d30: FunnelRow; d60: FunnelRow; d90: FunnelRow; undated: FunnelRow } {
-  const today = day(todayISO) || isoDay(new Date());
+): { overdue: FunnelRow; d30: FunnelRow; d60: FunnelRow; d90: FunnelRow; undated: FunnelRow } {
+  const today = day(todayISO) || todayIST();
   const mkRow = (phase: string): FunnelRow => ({ phase, count: 0, value: 0, ids: [] });
-  const out = { d30: mkRow("30"), d60: mkRow("60"), d90: mkRow("90"), undated: mkRow("undated") };
+  const out = {
+    overdue: mkRow("overdue"),
+    d30: mkRow("30"), d60: mkRow("60"), d90: mkRow("90"), undated: mkRow("undated"),
+  };
   for (const d of (deals || []).filter(isOpen)) {
     const dues = [day(d.nextStepDue), ...((tasksByDeal && tasksByDeal[d.id]) || []).map(day)]
       .filter((x) => !!x).sort();
     const due = dues[0];
+    /* B2. The 30-day test had no LOWER bound, so every commitment that had
+       already lapsed — a next step due in 2024 — was reported as expected to
+       close inside the next month. A date in the past is not a forecast; it
+       is a thing somebody has stopped doing. It gets its own bucket and is
+       kept out of the forward windows entirely. */
     const row = !due ? out.undated
+      : due < today ? out.overdue
       : due <= addDays(today, 30) ? out.d30
       : due <= addDays(today, 60) ? out.d60
       : due <= addDays(today, 90) ? out.d90
@@ -461,8 +533,15 @@ export function targetFor(
   standing: Record<string, Record<string, number>>,
   personId: string, periodKey: string, metric: string
 ): { value: number; source: "period" | "standing" | "none" } {
+  /* B8. A period row holding 0 means "no target this period", set on purpose.
+     Testing > 0 discarded it and fell through to the standing target, so
+     zeroing a target silently restored the old one. Presence of the key is
+     the test; only a MISSING row falls back. The standing set keeps the > 0
+     test, because that is how every other screen has always read it. */
   const p = byPeriod && byPeriod[periodKey] && byPeriod[periodKey][personId];
-  if (p && p[metric] != null && Number(p[metric]) > 0) return { value: Number(p[metric]), source: "period" };
+  if (p && p[metric] != null && !isNaN(Number(p[metric]))) {
+    return { value: Number(p[metric]), source: "period" };
+  }
   const s = standing && standing[personId];
   if (s && s[metric] != null && Number(s[metric]) > 0) return { value: Number(s[metric]), source: "standing" };
   return { value: 0, source: "none" };

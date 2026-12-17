@@ -61,6 +61,27 @@ const degraded = new Set<string>();
 // forgets what you enter.
 export const schemaGaps = new Set<string>();
 
+/* ─── A1. WHICH END OF A LONG LOG GETS KEPT ────────────────────────────────
+   PostgREST truncates an unbounded select, and the cut falls at the END of
+   the ordered result. These three logs were ordered `.order("at")` — ASCENDING
+   — so the rows that got thrown away were the NEWEST ones: exactly the rows
+   every current-month figure is made of.
+
+   While the only consumer was company-note prose that nobody scrolled to the
+   bottom of, this was invisible. It stopped being invisible when the touch log
+   began feeding the Performance module's "Meetings held" and the move log
+   began dating wins: past the cut, a real meeting count reads 0 and a real PO
+   reads as no order, with nothing on screen to say the data was trimmed.
+
+   So: ask for the newest rows explicitly, with a ceiling well above the
+   default, then hand them back OLDEST-FIRST, which is the order every existing
+   consumer already expects. Nothing downstream changes except which end of a
+   very long log survives.                                                   */
+const LOG_CEILING = 20000;
+
+const newestFirstThenAscending = (q: any, label: string) =>
+  rows(q.limit(LOG_CEILING), label).then((r: any[]) => (r || []).slice().reverse());
+
 /* ---------- load ---------- */
 
 // Everything the app needs, in its existing shapes. One round of parallel
@@ -77,9 +98,13 @@ export async function loadWorkspace() {
     rows(tbl(supabase, "orgs").select("*"), "orgs"),
     tbl(supabase, "contacts").select("*").then((r: any) => r.data || []),
     rows(tbl(supabase, "org_detail").select("*"), "org_detail"),
-    rows(tbl(supabase, "org_activities").select("*").order("at"), "org_activities"),
+    newestFirstThenAscending(
+      tbl(supabase, "org_activities").select("*").order("at", { ascending: false }),
+      "org_activities"),
     rows(tbl(supabase, "deals").select("*"), "deals"),
-    rows(tbl(supabase, "deal_moves").select("*").order("at"), "deal_moves"),
+    newestFirstThenAscending(
+      tbl(supabase, "deal_moves").select("*").order("at", { ascending: false }),
+      "deal_moves"),
     rows(tbl(supabase, "targets").select("*").eq("period", TARGET_PERIOD), "targets"),
     rows(tbl(supabase, "trainings").select("*"), "trainings"),
     rows(tbl(supabase, "work_updates").select("*"), "work_updates"),
@@ -97,8 +122,9 @@ export async function loadWorkspace() {
     // 23-pipeline-brain.sql tables — degrade to empty until the migration runs.
     tbl(supabase, "deal_stages").select("*").order("seq")
       .then((r: any) => { if (r.error) degraded.add("deal_stages"); return r.data || []; }),
-    tbl(supabase, "temperature_moves").select("*").order("at")
-      .then((r: any) => r.data || []),
+    tbl(supabase, "temperature_moves").select("*")
+      .order("at", { ascending: false }).limit(LOG_CEILING)
+      .then((r: any) => (r.data || []).slice().reverse()),
     tbl(supabase, "rfq_links").select("*").order("created_at", { ascending: false })
       .then((r: any) => r.data || []),
   ]);
@@ -1193,14 +1219,22 @@ export async function loadTouches(orgId: string): Promise<any[]> {
 export async function loadRecentTouches(limit = 150): Promise<any[]> {
   const { data } = await tbl(supabase, "org_activities").select("*")
     .neq("kind", "note").order("occurred_at", { ascending: false }).limit(limit);
-  return (data || []).map((a: any) => ({
-    id: a.id, companyId: a.org_id, kind: a.kind, direction: a.direction,
-    subject: a.subject || "", body: a.body || "", contactName: a.contact_name || "",
-    at: a.occurred_at || a.at, loggedAt: a.at, author: a.author_id,
-    dealId: a.deal_id || "", meetingId: a.meeting_id || "",
-    link: a.link || "", driveFile: a.drive_file || "", source: a.source || "manual",
-    ai: a.ai || {},
-  }));
+  return (data || []).map(touchOut);     // one shape, not a second copy of it
+}
+
+/* A2. The whole touch log, newest-first and bounded, mapped through the same
+   touchOut as every other reader.
+
+   loadWorkspace fetches this once at sign-in. That was fine while the log only
+   fed company-note prose, which nobody expects to update without a reload. It
+   stopped being fine when the log began feeding the Performance module's
+   "Meetings held": a meeting logged at 11:00 did not reach the reader's own
+   KPI until a full browser reload, and a dept head saw the stale figure for
+   every agent on the team. This is what refreshes it in place. */
+export async function loadAllTouches(): Promise<any[]> {
+  const { data } = await tbl(supabase, "org_activities").select("*")
+    .neq("kind", "note").order("occurred_at", { ascending: false }).limit(LOG_CEILING);
+  return (data || []).map(touchOut);
 }
 
 export async function saveTouch(t: any): Promise<string | null> {
