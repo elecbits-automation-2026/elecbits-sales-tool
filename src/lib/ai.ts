@@ -45,7 +45,19 @@ export async function askClaude(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ system: sys, messages, maxTokens: opts.maxTokens || 1000 }),
   });
-  if (!res.ok) throw new Error("AI request failed (" + res.status + ")");
+  if (!res.ok) {
+    /* /api/claude already decodes the upstream reason (an expired key, no
+       credit on the account, a bad model id) into { type, detail }. Throwing
+       the bare status discarded all of it, so every caller could only say
+       "try again" about a failure that will keep failing until someone looks
+       at the Vercel env. Carry the reason up with the status. */
+    let why = "";
+    try {
+      const b = await res.json();
+      why = [b && b.type, (b && b.detail) || (b && b.error)].filter(Boolean).join(" — ");
+    } catch (e) { /* no JSON body — the status alone is all there is */ }
+    throw new Error("AI request failed (" + res.status + (why ? ": " + why : "") + ")");
+  }
   const data = await res.json();
   return (data && data.text) || "";
 }
