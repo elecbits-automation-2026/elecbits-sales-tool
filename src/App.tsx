@@ -6,15 +6,15 @@ import {
   ArrowRight, Users, GraduationCap, ClipboardList, Phone, FileText,
   Bot, Database, CalendarCheck2, Sun, Moon, ListTodo, FolderOpen, PencilRuler,
   ExternalLink, BadgeCheck, Rocket, Gauge, Lightbulb, Paperclip, Play, GitBranch, Video,
-  Compass
-} from "lucide-react";
+  Compass, ThumbsDown, LayoutDashboard, Target} from "lucide-react";
 import { supabase } from "./lib/supabase";
 import {
   loadWorkspace, syncUsers, syncCompanies, syncDeals, syncKpis, syncTrainings,
   syncWorklogs, syncKnowledge, syncExpenses, syncScrums, syncMemory, syncGates,
   syncTasks, syncLlds, syncQuestionSet, mintClientId, submitProjectRequest,
   loadChat, loadChatDates, saveChat, saveSession, loadAllIdeas,
-  loadTouches, loadRecentTouches, saveTouch, deleteTouch, loadCommitments, saveCommitments,
+  loadTouches, loadRecentTouches, loadAllTouches, saveTouch, deleteTouch, loadCommitments, saveCommitments,
+  loadPeriodTargets, savePeriodTargets,
   deleteTask, deleteScrum, deleteDeal, mergeDeals,
   saveDealPlan, setTemperature, loadScrumSessions, upsertScrumSession,
   saveRfqLink, setRequestOvertake, deleteCompany, removeFromRoster, setCapacity, loadClientLog, loadAllClientLogs,
@@ -23,6 +23,12 @@ import {
 } from "./lib/data";
 import { registerClient, registerDeal, registerPeek, registerStatus } from "./lib/register";
 import { belongsToDeal, soleDealId, matchDeal, dealContact, contactLine, nextStepState, dealSignal, onDeal, onDealAny, dealPeople, detachChildren } from "./lib/scope";
+import {
+  activityActuals, ageDays, ageing, attainment, conversionRate, day, expectedClosures,
+  funnel, growth, inRange, isOpen, isWon, leadAt, lostAt, lostDeals, perPerson, todayIST, undatedWins,
+  periodOf, phaseOfDeal, pipelineValue, prevPeriod, stageConversion, targetFor,
+  wonAt, wonValue,
+} from "./lib/metrics";
 import { searchBrain, brainContext, brainStatus, brainLearn, brainFolders, setBrainFolder } from "./lib/brain";
 import { signInOrUp, signOut, currentAuthEmail, bootstrapFirstAdmin } from "./lib/auth";
 import {
@@ -496,7 +502,34 @@ function ledClass(color) {
 }
 
 /* actuals for one user id (own activity only) */
-function actualsForId(userId, companies, deals, mk) {
+/* ─── WHY THREE OF THESE METRICS USED TO BE PERMANENTLY ZERO ───────────────
+   Meetings held, RFQs raised and Quotes sent counted STAGE MOVES into
+   first_meeting / physical_meeting / rfq / quote_lld. No line of this
+   codebase has ever written those values. Every write to deals.stage is
+   "lead" (four creation sites) or "po" (two Closed-Won sites); the only
+   generic stage mover, applyMove, is reachable only with to: "lost", which
+   leaves stage untouched. So the three counters read 0 for every salesperson
+   on every day — which also dragged kpiPace down and fired the "behind
+   target" alarm at < 0.6 against targets that could not be met.
+
+   They now count the acts themselves, from records the team genuinely
+   creates:
+
+     meetings  org_activities rows of kind meeting or visit, dated by
+               occurred_at (when it happened, not when it was typed).
+     rfqs      rfq_links raised — the client-facing requirement link.
+     quotes    those rfq_links whose `offer` includes an entry of kind
+               "quote", i.e. we put a price in front of the client.
+
+   A link that both gathers a requirement and carries a quote counts once in
+   each. That is two different acts recorded on one row, not double counting:
+   these are counts of activity, never sums of money.
+
+   Attribution stays as it was — the person who DID the thing (author_id,
+   created_by, h.by), not the deal owner — so the change is to the source of
+   each number, not to whose column it lands in. POs and revenue are
+   untouched: they already counted a real event.                           */
+function actualsForId(userId, companies, deals, mk, touches, rfqLinks) {
   const inM = (iso) => iso && iso.slice(0, 7) === mk;
   const myCompanies = companies.filter((c) => c.accountOwner === userId);
   const a = { companies: 0, meetings: 0, rfqs: 0, quotes: 0, pos: 0, revenue: 0, completeness: 0 };
@@ -504,12 +537,10 @@ function actualsForId(userId, companies, deals, mk) {
   deals.forEach((d) => {
     (d.history || []).forEach((h) => {
       if (h.by !== userId || !inM(h.at)) return;
-      if (h.to === "first_meeting" || h.to === "physical_meeting") a.meetings++;
-      if (h.to === "rfq") a.rfqs++;
-      if (h.to === "quote_lld") a.quotes++;
       if (h.to === "po") { a.pos++; a.revenue += Number(d.value || 0); }
     });
   });
+  Object.assign(a, activityActuals(userId, touches, rfqLinks, mk));
   a.completeness = myCompanies.length
     ? Math.round(myCompanies.reduce((s, c) => s + completeness(c), 0) / myCompanies.length)
     : 0;
@@ -524,25 +555,25 @@ function teamOf(user, users) {
 }
 
 /* aggregated actuals: dept head = sum of own + team agents */
-function actualsForUser(user, users, companies, deals, mk) {
+function actualsForUser(user, users, companies, deals, mk, touches, rfqLinks) {
   if (!user) return null;
   if (user.role === "dept_head") {
     const ids = [user.id, ...teamOf(user, users).map((u) => u.id)];
-    const list = ids.map((id) => actualsForId(id, companies, deals, mk));
+    const list = ids.map((id) => actualsForId(id, companies, deals, mk, touches, rfqLinks));
     const sum = { companies: 0, meetings: 0, rfqs: 0, quotes: 0, pos: 0, revenue: 0, completeness: 0 };
     list.forEach((a) => KPI_METRICS.forEach((m) => { sum[m.key] += a[m.key]; }));
     const owned = companies.filter((c) => ids.includes(c.accountOwner));
     sum.completeness = owned.length ? Math.round(owned.reduce((s, c) => s + completeness(c), 0) / owned.length) : 0;
     return sum;
   }
-  return actualsForId(user.id, companies, deals, mk);
+  return actualsForId(user.id, companies, deals, mk, touches, rfqLinks);
 }
 
-function kpiPace(user, users, companies, deals, kpis) {
+function kpiPace(user, users, companies, deals, kpis, touches, rfqLinks) {
   const t = kpis[user.id];
   if (!t) return null;
   const mk = monthKey();
-  const a = actualsForUser(user, users, companies, deals, mk);
+  const a = actualsForUser(user, users, companies, deals, mk, touches, rfqLinks);
   const now = new Date();
   const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
   const frac = Math.max(0.05, now.getDate() / dim);
@@ -580,8 +611,8 @@ function disciplineScore(userId, worklogs) {
 
 function healthOf(user, data) {
   if (!user || user.role === "admin" || user.role === "finance") return null;
-  const { users, companies, deals, kpis, trainings, worklogs } = data;
-  const k = kpiPace(user, users, companies, deals, kpis);
+  const { users, companies, deals, kpis, trainings, worklogs, touches, rfq } = data;
+  const k = kpiPace(user, users, companies, deals, kpis, touches, rfq);
   const t = trainingScore(user.id, trainings).score;
   const d = disciplineScore(user.id, worklogs).score;
   const kk = k == null ? 0.7 : k; // no targets set yet: neutral-ish
@@ -590,7 +621,7 @@ function healthOf(user, data) {
 
 function fixNowItems(user, data) {
   if (!user) return [];
-  const { users, companies, deals, kpis, trainings, worklogs } = data;
+  const { users, companies, deals, kpis, trainings, worklogs, touches, rfq } = data;
   const items = [];
   const scopeIds = user.role === "dept_head" ? [user.id, ...teamOf(user, users).map((u) => u.id)] : [user.id];
   companies.filter((c) => scopeIds.includes(c.accountOwner) && completeness(c) < 70).forEach((c) => {
@@ -610,7 +641,7 @@ function fixNowItems(user, data) {
     const t = kpis[user.id];
     if (t) {
       const mk = monthKey();
-      const a = actualsForUser(user, users, companies, deals, mk);
+      const a = actualsForUser(user, users, companies, deals, mk, touches, rfq);
       const now = new Date();
       const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
       const frac = Math.max(0.05, now.getDate() / dim);
@@ -773,6 +804,29 @@ export default function App() {
   const [questionSets, setQuestionSets] = useState({});
   const [requests, setRequests] = useState([]);
   const [rfq, setRfq] = useState([]);
+  /* The client touch log, as rows. Already fetched by loadWorkspace and
+     previously discarded — see the note on `touches` there. Read-only here:
+     touches are written per-company through saveTouch, never as a whole
+     array, so there is deliberately no saveTouches. */
+  const [touches, setTouches] = useState([]);
+  /* A2. The touch log feeds the Performance module's "Meetings held", so it
+     cannot be a sign-in snapshot. Anything that WRITES a touch calls this —
+     not anything that merely opens a screen: it is a full-table read, and
+     hanging it off a tab open meant re-fetching the whole activity log every
+     time somebody clicked through a company.
+
+     The sequence guard is not theoretical. Log a touch and immediately log a
+     second: two fetches are in flight, and if the first lands last it
+     reinstates a list without the second touch in it — the row disappears
+     from the KPI until the next reload. Only the newest response may win. */
+  const touchSeq = useRef(0);
+  const refreshTouches = useCallback(async () => {
+    const mine = ++touchSeq.current;
+    try {
+      const fresh = await loadAllTouches();
+      if (mine === touchSeq.current) setTouches(fresh);
+    } catch (e) { /* keep what we have */ }
+  }, []);
   const [corePeople, setCorePeople] = useState([]);
   const [contacts, setContacts] = useState([]);   // core.contacts — a client's people
 
@@ -867,6 +921,7 @@ export default function App() {
         setTasks(ws.tasks || []); setLlds(ws.llds || []);
         setQuestionSets(ws.questionSets || {}); setRequests(ws.requests || []);
         setRfq(ws.rfq || []);
+        setTouches(ws.touches || []);
         setCorePeople(ws.corePeople || []);
         setContacts(ws.contacts || []);
         setMemoryText(memoryTextFrom(ws.memory || []));
@@ -965,9 +1020,15 @@ export default function App() {
   };
 
   const me = (authEmail && users.find((u) => (u.email || "").toLowerCase() === authEmail && u.active !== false)) || null;
-  const data = { users, companies, deals, kpis, trainings, worklogs, knowledge, expenses, gates, scrums, memory, tasks, llds, questionSets, requests, rfq, setRfq, refreshRfq, rfqCheckedAt, corePeople, contacts, setContacts };
-  const myHealth = useMemo(() => healthOf(me, data), [me, users, companies, deals, kpis, trainings, worklogs]);
-  const fixNow = useMemo(() => (me ? fixNowItems(me, data) : []), [me, users, companies, deals, kpis, trainings, worklogs]);
+  const data = { users, companies, deals, kpis, trainings, worklogs, knowledge, expenses, gates, scrums, memory, tasks, llds, questionSets, requests, rfq, setRfq, touches, refreshTouches, refreshRfq, rfqCheckedAt, corePeople, contacts, setContacts };
+  /* A3. healthOf and fixNowItems read `touches` and `rfq` now. `rfq` is
+     replaced every 60s by refreshRfq and `touches` whenever one is logged,
+     neither of which touches any of the original seven — so without these two
+     deps the sidebar health badge and the Fix Now list served numbers that
+     Performance > KPI, which recomputes inline, had already corrected. The two
+     disagreed on the same screen. */
+  const myHealth = useMemo(() => healthOf(me, data), [me, users, companies, deals, kpis, trainings, worklogs, touches, rfq]);
+  const fixNow = useMemo(() => (me ? fixNowItems(me, data) : []), [me, users, companies, deals, kpis, trainings, worklogs, touches, rfq]);
 
   const logout = () => { signOut(); };
 
@@ -1014,6 +1075,7 @@ export default function App() {
           </div>
         )}
         <main key={tab} className="flex-1 min-w-0 p-4 md:p-6 overflow-x-hidden fade">
+          {tab === "dashboard" && <DashboardView me={me} data={data} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} openDeal={(id) => { setTab("pipeline"); setOpenDealId(id); }} openTasks={openTasksFor} />}
           {tab === "companies" && <CompaniesView me={me} data={data} saveCompanies={saveCompanies} saveDeals={saveDeals} saveTasks={saveTasks} focusCompanyId={focusCompanyId} setFocusCompanyId={setFocusCompanyId} setTab={setTab} />}
           {tab === "pipeline" && <PipelineView me={me} data={data} saveDeals={saveDeals} saveCompanies={saveCompanies} saveTasks={saveTasks} openDealId={openDealId} clearOpenDeal={clearOpenDeal} openTasks={openTasksFor} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} />}
           {tab === "tasks" && <MyTasksView me={me} data={data} saveTasks={saveTasks} saveScrums={saveScrums} saveDeals={saveDeals} saveCompanies={saveCompanies} focusCompanyId={focusTaskCompanyId} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} />}
@@ -1157,6 +1219,7 @@ function navGroups(me) {
   const isAdmin = me.role === "admin";
   const groups = [
     { label: "Sell", items: [
+      { key: "dashboard", label: "Dashboard", icon: LayoutDashboard },
       { key: "pipeline", label: "Pipeline", icon: Columns },
       { key: "companies", label: "Companies", icon: Building2 },
       { key: "rfqs", label: "RFQs", icon: FileText },
@@ -4558,6 +4621,1301 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
   );
 }
 
+/* ═══ SALES DASHBOARD & INTELLIGENCE ═══════════════════════════════════════
+   Four views over data the tool already holds. Everything here READS; the
+   dashboard never writes a deal, a task or a touch, so it can never trip
+   upsertAndPrune (src/lib/data.ts) — which deletes table-wide anything not in
+   the array it was handed, and would happily treat a period-filtered list as
+   the whole table.
+
+   Three rules this view keeps, each of them a bug the codebase already has
+   on record:
+
+   · VISIBILITY is onDealAny(scopeIds). ATTRIBUTION is ownerId. Counting a
+     deal for both its primary and its secondary owner is how a team total
+     comes to exceed the pipeline total it is meant to break down.
+   · Anything joined to a deal goes through belongsToDeal, never companyId —
+     companyId is what once put one deal's RFQ badge on all of a company's
+     cards, and a sibling project's tasks in the Deal Room.
+   · A figure with no data source shows that it has none. It never shows 0.
+
+   On filter state: <main key={tab}> remounts every view on every tab change
+   (src/App.tsx), so view-local filters do not survive a trip to Pipeline and
+   back. The Daily Scrum solved this with localStorage and so does this —
+   otherwise a drill-down into a deal costs the reader every filter they set. */
+
+/* B4. Keyed by WHO is reading. A single shared key let one person's stored
+   filters be restored for the next person to sign in on the same browser —
+   and `scope: "team"` among them handed an agent org-wide visibility he could
+   neither have set nor clear, because the Mine/Everyone toggle is hidden for
+   his role. The key carries the user id, and scope is re-derived from the
+   role on every load rather than trusted from storage. */
+const DASH_FILTER_KEY = (userId) => "eb.dash.filters.v2." + (userId || "anon");
+
+const DASH_PERIODS = [
+  ["day", "Day"], ["week", "Week"], ["month", "Month"],
+  ["quarter", "Quarter"], ["year", "Year"], ["fy", "FY"], ["custom", "Custom"],
+];
+
+/* tempColor() answers for the four temperature bands and falls through to
+   blue for anything else, so a won deal and a lost deal would both render
+   as a blue chip. The board colours its won and lost columns green and
+   slate; these keep the chips in step with it. */
+const phaseChip = (k) => (k === "won" ? "green" : k === "lost" ? "slate" : tempColor(k));
+const phaseLabel = (k) => (PHASES.find(([x]) => x === k) || [, k])[1];
+
+/* A number nobody has a source for. Reads as an absence, not as a zero —
+   the difference between "we sent no quotes" and "we do not record quotes". */
+function NoSource({ what, why }) {
+  return (
+    <div className="bg-white border border-dashed border-slate-300 rounded-lg p-4">
+      <p className="text-xs font-medium text-slate-500">{what}</p>
+      <p className="mt-2 font-mono tabular-nums text-2xl text-slate-300">—</p>
+      <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">{why}</p>
+    </div>
+  );
+}
+
+/* One KPI card. Same shape as the Performance module's tile so the two
+   screens read as one system: label, value, optional denominator, bar,
+   footnote. `onDrill` makes the whole card the door to its own records —
+   a card you cannot open is a claim you cannot check. */
+function Stat({ label, value, sub, of, pct, color = "blue", hint, onDrill, dim }) {
+  const body = (
+    <>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-medium text-slate-500">{label}</p>
+        {color === "red" ? <Dot color="red" pulse /> : null}
+      </div>
+      <p className={cls("mt-2 font-mono tabular-nums text-2xl", dim ? "text-slate-400" : "text-slate-900")}>
+        {value}{of ? <span className="text-sm text-slate-400"> / {of}</span> : null}
+      </p>
+      {pct != null && <Bar pct={pct} color={color} className="mt-2" />}
+      {(sub || hint) && <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">{sub || hint}</p>}
+    </>
+  );
+  const cl = cls("bg-white border rounded-lg p-4 text-left w-full",
+    color === "red" ? "border-red-300 ring-1 ring-red-200" : "border-slate-200",
+    onDrill ? "hover:border-blue-400 hover:ring-1 hover:ring-blue-100 cursor-pointer transition" : "");
+  return onDrill
+    ? <button type="button" onClick={onDrill} className={cl}>{body}</button>
+    : <div className={cl}>{body}</div>;
+}
+
+/* A horizontal bar in a row — the only chart idiom this codebase has, and
+   the one its dark theme already knows how to recolour. */
+function RowBar({ label, count, value, pct, color, onClick, right }) {
+  return (
+    <button type="button" onClick={onClick} disabled={!onClick}
+      className={cls("w-full text-left px-3 py-2 rounded-lg", onClick ? "hover:bg-blue-50/50 cursor-pointer" : "cursor-default")}>
+      <div className="flex items-center justify-between gap-3 mb-1">
+        <span className="text-xs font-medium text-slate-700 truncate">{label}</span>
+        <span className="text-[11px] font-mono tabular-nums text-slate-500 flex-none">
+          {right != null ? right : <>{count} · {fmtINRc(value || 0)}</>}
+        </span>
+      </div>
+      <Bar pct={pct} color={color} />
+    </button>
+  );
+}
+
+/* Growth, with the honesty that a rise from nothing is not a percentage. */
+function Delta({ label, now, before, money }) {
+  const g = growth(now, before);
+  const fmt = (v) => (money ? fmtINRc(v) : Math.round(v));
+  return (
+    <div className="px-3 py-2">
+      <p className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider">{label}</p>
+      <p className="font-mono tabular-nums text-sm text-slate-800 mt-0.5">{fmt(now)}</p>
+      <p className={cls("text-[11px] font-mono tabular-nums mt-0.5",
+        g == null ? "text-slate-400" : g > 0 ? "text-green-600" : g < 0 ? "text-red-600" : "text-slate-500")}>
+        {g == null
+          ? (before === 0 && now > 0 ? "new — no prior period" : "no prior period")
+          : (g > 0 ? "+" : "") + Math.round(g * 100) + "% vs " + fmt(before)}
+      </p>
+    </div>
+  );
+}
+
+export function DashboardView({ me, data, openCompany, openDeal, openTasks }) {
+  const { users, companies, deals, tasks, kpis, touches, rfq } = data;
+
+  const [view, setView] = useState("overview");
+  const [drill, setDrill] = useState(null); // { title, note, deals? , rows? }
+
+  /* Filters outlive a remount. See the note above DASH_FILTER_KEY. */
+  const storeKey = DASH_FILTER_KEY(me.id);
+  const [f, setF] = useState(() => {
+    const base = { period: "month", from: "", to: "", person: "", company: "", industry: "", phase: "", scope: me.role === "agent" ? "mine" : "team" };
+    try {
+      const raw = localStorage.getItem(storeKey);
+      if (!raw) return base;
+      const saved = JSON.parse(raw);
+      /* Scope is an ACCESS decision, so it is never restored from storage —
+         it is re-derived from this reader's role every time. Everything else
+         here is a view preference and is safe to carry over. */
+      const { scope, ...prefs } = saved && typeof saved === "object" ? saved : {};
+      const next = { ...base, ...prefs };
+      if (me.role !== "agent" && (scope === "mine" || scope === "team")) next.scope = scope;
+      return next;
+    } catch (e) { return base; }
+  });
+  const set = (k, v) => setF((p) => {
+    const next = { ...p, [k]: v };
+    try { localStorage.setItem(storeKey, JSON.stringify(next)); } catch (e) { /* private mode */ }
+    return next;
+  });
+
+  /* Commitments and scrum sessions are not in the workspace load. They are
+     fetched HERE rather than being added to loadWorkspace, because that is
+     one shared all-slices fetch behind a single try/catch — a failure there
+     leaves the whole app with empty state, and lengthening it would cost
+     every user first paint for a screen most of them are not on. */
+  const [commits, setCommits] = useState(null);
+  const [sessions, setSessions] = useState(null);
+  const [periodTargets, setPeriodTargets] = useState({});
+  const reloadTargets = () => loadPeriodTargets().then(setPeriodTargets).catch(() => {});
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const [cs, ss, pt] = await Promise.all([
+        loadCommitments().catch(() => []),
+        loadScrumSessions(dateDaysAgo(30)).catch(() => []),
+        loadPeriodTargets().catch(() => ({})),
+      ]);
+      if (!alive) return;
+      setCommits(cs || []); setSessions(ss || []); setPeriodTargets(pt || {});
+    })();
+    return () => { alive = false; };
+  }, []);
+
+  const period = useMemo(
+    () => periodOf(f.period, undefined, { from: f.from, to: f.to }),
+    [f.period, f.from, f.to]);
+  const prev = useMemo(() => prevPeriod(period), [period.key, period.kind]);
+
+  /* WHO this reader may see. Identical in shape to the pipeline board's own
+     scoping so the dashboard and the board never disagree about the size of
+     the book — including the board's deliberate rule that an owner-less deal
+     surfaces in a team view rather than vanishing. */
+  const rosterIds = useMemo(() => new Set(users.map((u) => u.id)), [users]);
+  const scopeIds = useMemo(() => (
+    f.scope === "mine" ? [me.id]
+      : me.role === "dept_head" ? [me.id, ...teamOf(me, users).map((u) => u.id)]
+      : users.map((u) => u.id)
+  ), [f.scope, me.id, me.role, users]);
+
+  /* The filtered deal set every figure on this screen is computed from.
+     Period is deliberately NOT applied here: a deal is in scope regardless of
+     when it moved, and each metric decides for itself which date matters —
+     wins by their win date, leads by their creation date, open pipeline by
+     nothing at all. Filtering the set by period up front would silently empty
+     the funnel of every deal that simply did not move this month. */
+  /* Visibility alone, before any of the view filters. Two things read it:
+     `scoped` below, and the company dropdown — which was listing EVERY
+     company in the database to every reader. Selecting one an agent has no
+     project on returned nothing, so no figures leaked, but the client list
+     itself did. The dropdown now offers the companies he can actually
+     reach. */
+  const visible = useMemo(() => (deals || []).filter((d) => !!d
+    && (onDealAny(d, scopeIds) || (f.scope !== "mine" && !dealPeople(d).some((id) => rosterIds.has(id))))),
+    [deals, scopeIds, rosterIds, f.scope]);
+  const visibleCompanies = useMemo(() => {
+    const ids = new Set(visible.map((d) => d.companyId));
+    /* Keep whatever is CURRENTLY selected in the list even if it no longer
+       qualifies. A <select> whose value is absent from its options renders
+       blank while the filter is still applied, so the screen would show a
+       filtered, apparently-unfiltered view — and the only way back is to
+       guess which option to pick. */
+    if (f.company) ids.add(f.company);
+    return companies.filter((c) => c && ids.has(c.id))
+      .sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  }, [companies, visible, f.company]);
+
+  const scoped = useMemo(() => {
+    const byIndustry = f.industry
+      ? new Set(companies.filter((c) => (c.industry || "") === f.industry).map((c) => c.id))
+      : null;
+    return (deals || []).filter((d) => {
+      if (!d) return false;
+      if (!(onDealAny(d, scopeIds) || (f.scope !== "mine" && !dealPeople(d).some((id) => rosterIds.has(id))))) return false;
+      /* B3. Owner only. Admitting the SECONDARY owner here looked generous and
+         quietly broke the arithmetic: every money figure on this screen is
+         summed over `scoped` and credits the whole deal value, so one ₹18.5L
+         project owned by Amit with Garvit supporting showed ₹18.5L under
+         Amit AND ₹18.5L under Garvit — two selections summing to ₹37L against
+         an ₹18.5L book. metrics.ts rule 3: attribution is ownerId; being on a
+         deal is visibility. Support is still reported, as the "supporting"
+         count on Team performance, where it cannot be mistaken for revenue. */
+      if (f.person && d.ownerId !== f.person) return false;
+      if (f.company && d.companyId !== f.company) return false;
+      if (byIndustry && !byIndustry.has(d.companyId)) return false;
+      if (f.phase && phaseOfDeal(d) !== f.phase) return false;
+      return true;
+    });
+  }, [deals, companies, scopeIds, rosterIds, f.person, f.company, f.industry, f.phase, f.scope]);
+
+  const nameOf = (id) => (users.find((u) => u.id === id) || {}).name || "—";
+  const compOf = (id) => (companies.find((c) => c.id === id) || {}).name || "—";
+
+  /* Earliest committed date per deal, for expected closures — open tasks
+     joined through belongsToDeal, never by companyId. */
+  const duesByDeal = useMemo(() => {
+    const out = {};
+    for (const d of scoped) {
+      const ds = (tasks || [])
+        .filter((t) => t && t.status !== "done" && t.due && belongsToDeal(t, d, deals))
+        .map((t) => t.due);
+      if (ds.length) out[d.id] = ds;
+    }
+    return out;
+  }, [scoped, tasks, deals]);
+
+  const show = (title, list, note) => setDrill({ title, deals: list, note });
+
+  /* Same reasoning as the company list: offer the industries this reader can
+     actually reach, not every industry in the database. */
+  const industries = useMemo(() => {
+    const set = new Set(visibleCompanies.map((c) => c.industry).filter(Boolean));
+    if (f.industry) set.add(f.industry);          // same reason as above
+    return Array.from(set).sort();
+  }, [visibleCompanies, f.industry]);
+
+  const TABS = [
+    ["overview", "Sales overview", Gauge],
+    ["funnel", "Pipeline & funnel", Columns],
+    ["quotes", "Quotations & orders", Receipt],
+    ["team", "Team performance", Users],
+  ];
+
+  const shared = { me, data: { ...data, targetsByPeriod: periodTargets }, f, period, prev, scoped, visible, scopeIds, duesByDeal, show, nameOf, compOf, commits, sessions, openCompany, openDeal, openTasks, reloadTargets };
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3 mb-1">
+        <div>
+          <h2 className="text-lg font-semibold text-slate-900">Dashboard</h2>
+          <p className="text-xs text-slate-500">
+            {period.label} · {scoped.length} {scoped.length === 1 ? "project" : "projects"} in view
+          </p>
+        </div>
+      </div>
+
+      {/* the PMS filter bar, the same one the pipeline board uses */}
+      <div className="bg-white border border-slate-200 rounded-xl p-3 mb-4 flex flex-wrap items-center gap-2.5">
+        <div className="flex rounded-lg border border-slate-300 overflow-hidden text-xs">
+          {DASH_PERIODS.map(([k, l]) => (
+            <button key={k} onClick={() => set("period", k)}
+              className={cls("px-2.5 py-1 font-medium", f.period === k ? "bg-blue-600 text-white" : "bg-white text-slate-600")}>
+              {l}
+            </button>
+          ))}
+        </div>
+
+        {f.period === "custom" && (
+          <>
+            <Input type="date" value={f.from} onChange={(e) => set("from", e.target.value)} className="w-36" />
+            <span className="text-xs text-slate-400">→</span>
+            <Input type="date" value={f.to} onChange={(e) => set("to", e.target.value)} className="w-36" />
+          </>
+        )}
+
+        {me.role !== "agent" && (
+          <div className="flex rounded-lg border border-slate-300 overflow-hidden text-xs">
+            {[["mine", "Mine"], ["team", me.role === "admin" ? "Everyone" : "My team"]].map(([k, l]) => (
+              <button key={k} onClick={() => set("scope", k)}
+                className={cls("px-2.5 py-1 font-medium", f.scope === k ? "bg-blue-600 text-white" : "bg-white text-slate-600")}>
+                {l}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <Sel value={f.person} onChange={(e) => set("person", e.target.value)} className="w-40">
+          <option value="">Everyone</option>
+          {users.filter((u) => u.active !== false && scopeIds.includes(u.id))
+            .map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+        </Sel>
+
+        <Sel value={f.company} onChange={(e) => set("company", e.target.value)} className="w-44">
+          <option value="">All companies</option>
+          {visibleCompanies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </Sel>
+
+        <Sel value={f.industry} onChange={(e) => set("industry", e.target.value)} className="w-40">
+          <option value="">All industries</option>
+          {industries.map((i) => <option key={i} value={i}>{i}</option>)}
+        </Sel>
+
+        <Sel value={f.phase} onChange={(e) => set("phase", e.target.value)} className="w-36">
+          <option value="">All phases</option>
+          {PHASES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+        </Sel>
+
+        {/* Named in the brief, absent from the database. A disabled control
+            that says why beats silently dropping two filters somebody asked
+            for — see the footnote under the tab strip. */}
+        <Sel disabled value="" className="w-36 opacity-60" title="No vertical is stored on any record in this database.">
+          <option>Vertical —</option>
+        </Sel>
+        <Sel disabled value="" className="w-36 opacity-60" title="No project type is stored on a deal. The nearest field, deals.product, is free text.">
+          <option>Project type —</option>
+        </Sel>
+
+        {(f.person || f.company || f.industry || f.phase) && (
+          <Btn kind="subtle" size="sm" onClick={() => { set("person", ""); set("company", ""); set("industry", ""); set("phase", ""); }}>
+            Clear
+          </Btn>
+        )}
+        <span className="ml-auto text-xs text-slate-500 font-mono tabular-nums">
+          {period.from} → {period.to}
+        </span>
+      </div>
+
+      <div className="flex gap-1 border-b border-slate-200 mb-4 mt-2">
+        {TABS.map(([k, l, I]) => (
+          <button key={k} onClick={() => setView(k)}
+            className={cls("flex items-center gap-1.5 px-3 py-2 text-sm border-b-2 -mb-px", view === k ? "border-blue-600 text-blue-700 font-medium" : "border-transparent text-slate-500 hover:text-slate-800")}>
+            <I size={14} /> {l}
+          </button>
+        ))}
+      </div>
+
+      {view === "overview" && <DashOverview {...shared} />}
+      {view === "funnel" && <DashFunnel {...shared} />}
+      {view === "quotes" && <DashQuotes {...shared} />}
+      {view === "team" && <DashTeam {...shared} />}
+
+      {drill && (
+        <Modal wide title={drill.title} onClose={() => setDrill(null)}
+          footer={<Btn kind="ghost" onClick={() => setDrill(null)}>Close</Btn>}>
+          {drill.note && <p className="text-xs text-slate-500 mb-3">{drill.note}</p>}
+          {!drill.deals || !drill.deals.length
+            ? <Empty icon={Search} title="Nothing here" sub="No project matches this figure under the current filters." />
+            : (
+              <div className="overflow-x-auto -mx-5">
+                <table className="w-full text-sm">
+                  <thead><tr className="text-left text-[10.5px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-200 bg-slate-50/60">
+                    <th className="py-2.5 px-4">Project</th><th className="py-2.5 px-4">Company</th>
+                    <th className="py-2.5 px-4">Phase</th><th className="py-2.5 px-4">Value</th>
+                    <th className="py-2.5 px-4">Owner</th><th className="py-2.5 px-4">Age</th>
+                  </tr></thead>
+                  <tbody>
+                    {[...drill.deals].sort((a, b) => Number(b.value || 0) - Number(a.value || 0)).map((d) => (
+                      <tr key={d.id} onClick={() => { setDrill(null); openDeal(d.id); }}
+                        className="border-b border-slate-100 last:border-0 hover:bg-blue-50/40 cursor-pointer">
+                        <td className="py-2.5 px-4 font-medium text-slate-800">{d.did || "—"}{dealProduct(d) ? <span className="text-slate-500 font-normal"> · {dealProduct(d)}</span> : null}</td>
+                        <td className="py-2.5 px-4 text-slate-600">{compOf(d.companyId)}</td>
+                        <td className="py-2.5 px-4"><Chip color={phaseChip(phaseOfDeal(d))}>{phaseLabel(phaseOfDeal(d))}</Chip></td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">{Number(d.value || 0) ? fmtINRc(d.value) : <span className="text-slate-300 text-xs">—</span>}</td>
+                        <td className="py-2.5 px-4 text-slate-600">{nameOf(d.ownerId)}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-slate-500">{ageDays(d)}d</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+        </Modal>
+      )}
+    </div>
+  );
+}
+
+/* ── A. SALES OVERVIEW ─────────────────────────────────────────────────────
+   The figures a sales head asks for first. Every card that stands on real
+   records opens them; the three that have no source in this database say so
+   in words instead of printing a zero.                                    */
+function DashOverview({ me, data, period, prev, scoped, scopeIds, duesByDeal, show, nameOf, compOf, commits, sessions, openTasks, openDeal }) {
+  const { users, kpis, tasks, deals, rfq, companies } = data;
+
+  const wonNow = scoped.filter((d) => isWon(d) && inRange(wonAt(d), period.from, period.to));
+  /* Won, but carrying no PO move row, so there is no date to place them by.
+     They are excluded from every windowed figure — and SAID to be, rather
+     than silently dropped as they were before. */
+  const undated = undatedWins(scoped);
+  const wonBefore = scoped.filter((d) => isWon(d) && inRange(wonAt(d), prev.from, prev.to));
+  const lostNow = lostDeals(scoped, period.from, period.to);
+  const leadsNow = scoped.filter((d) => inRange(leadAt(d), period.from, period.to));
+  const leadsBefore = scoped.filter((d) => inRange(leadAt(d), prev.from, prev.to));
+  /* Memoised so the two memos below actually memoise: `open` was a fresh
+     array on every render, which made it a dependency that always changed. */
+  const open = useMemo(() => scoped.filter(isOpen), [scoped]);
+  const booked = wonValue(scoped, period.from, period.to);
+  const bookedBefore = wonValue(scoped, prev.from, prev.to);
+  const conv = conversionRate(scoped, period.from, period.to);
+  const closures = expectedClosures(scoped, duesByDeal, undefined);
+
+  /* B1. Two faults here, and they compounded.
+
+     One: this read the WHOLE rfq table, ignoring scope, person and company,
+     so an agent filtered to "Mine" was shown the organisation's number while
+     the same figure on the Quotations tab — which IS scoped — showed his. The
+     two tabs disagreed with no filter changed. It is scoped now, by the same
+     visible deal set every other card obeys.
+
+     Two, and worse: it can never be anything but zero. `offer` is the field
+     that records what was put in front of the client, and the only code path
+     that creates an RFQ link writes `offer: []` hard-coded — no screen has
+     ever added an entry. So "Quotations submitted: 0" was not a measurement,
+     it was a field nobody fills, printed as though it were one. That is the
+     exact thing the brief forbids. quotesLive says whether this field has
+     EVER been written; until it has, the card says so instead of printing a
+     zero, and it starts counting by itself the day the RFQ screen records an
+     offer. Nothing is hard-coded off. */
+  const priced = (l) => !!l && (l.offer || []).some((o) => o && o.kind === "quote");
+  const quotesLive = (rfq || []).some(priced);
+  const visibleIds = useMemo(() => new Set(scoped.map((d) => d.id)), [scoped]);
+  const quotesSent = (rfq || []).filter((l) => l && priced(l)
+    && inRange(l.createdAt, period.from, period.to)
+    && (l.dealId ? visibleIds.has(l.dealId) : true));
+
+  /* Revenue target for the people in view. Period rows win over the standing
+     target; targetFor says which it used, and the footnote repeats it, because
+     a monthly target shown against a year of achievement is a lie told by
+     omission. */
+  /* B5. Only people this reader is actually scoped to. `scoped` contains
+     deals the reader can SEE, including ones owned by somebody else that they
+     merely support — so taking owners straight off it pulled another person's
+     revenue target into the denominator. An agent supporting one of Amit's
+     projects saw "achieved / ₹25L" instead of "/ ₹5L": his attainment read
+     ~20% of target rather than ~100%, and Amit's ₹20L followed by subtracting
+     his own. The scope list is the same one every other figure here obeys. */
+  const inScope = new Set(scopeIds);
+  const peopleInView = users.filter((u) => u.active !== false && inScope.has(u.id)
+    && scoped.some((d) => d.ownerId === u.id));
+  const targetBits = peopleInView.map((u) => targetFor(data.targetsByPeriod || {}, kpis, u.id, period.key, "revenue"));
+  const revTarget = targetBits.reduce((s, t) => s + t.value, 0);
+  const anyPeriodTarget = targetBits.some((t) => t.source === "period");
+  const att = attainment(booked, revTarget);
+
+  /* Management attention — the scrum's own questions, answered from the task
+     and commitment records rather than from what anybody said in the call. */
+  const sinceScrum = useMemo(() => {
+    /* B9. The field is `date`, not `onDate` — sessionOut (data.ts) maps
+       on_date to `date`. Reading a name that does not exist made every
+       comparison undefined, so sinceScrum was permanently "" and the WHOLE
+       scrum-integration block — done since, missed since, the attention
+       cards — silently rendered "no earlier scrum on record for you" for
+       everyone, forever. Caught in the browser, not by a test: the suite
+       never touched a scrum session. */
+    const mine = (sessions || []).filter((s) => s && s.personId === me.id && s.date && s.date < todayIST());
+    const last = mine.sort((a, b) => (a.date < b.date ? 1 : -1))[0];
+    return last ? last.date : "";
+  }, [sessions, me.id]);
+
+  /* One "today" on this screen. The metric engine dates everything by the IST
+     business day (metrics.ts, B7); these comparisons were using the browser's
+     day, so for a reader outside India the overdue tests and the engine's
+     windows could disagree by one day on the same card. */
+  const today = todayIST();
+  const dealIds = useMemo(() => new Set(scoped.map((d) => d.id)), [scoped]);
+  /* B6. These two sit under "since your scrum on <date>" and were filtered by
+     DEAL SCOPE, not by assignee — so an admin reading the default Everyone
+     view was shown the whole team's 23 closed tasks as his own, and other
+     people's overdue work as his own misses. The card says "your", so it
+     counts the reader's: assigned to them, or raised by them where nobody
+     else was named. Deal scope still applies, so a task on a project they
+     cannot see is still out. */
+  const myTasks = useMemo(() => (tasks || []).filter((t) => t
+    && (!t.dealId || dealIds.has(t.dealId))
+    && (t.assignee === me.id || (!t.assignee && t.author === me.id))), [tasks, dealIds, me.id]);
+  const doneSince = sinceScrum ? myTasks.filter((t) => t.status === "done" && day(t.doneAt) > sinceScrum) : [];
+  const missedSince = sinceScrum ? myTasks.filter((t) => t.status !== "done" && t.due && t.due >= sinceScrum && t.due < today) : [];
+  /* The same correction as B6, which stopped one card short. "Overdue
+     commitments" sits under the same "since your scrum" heading and was
+     counting every open promise in the organisation — loadCommitments is
+     called with no org id, so `commits` is the whole table. Scoped two ways
+     now: to the reader where a commitment names an owner, and to projects
+     they can see where it does not. An admin on the Everyone scope still
+     sees everything, because everything is in their scope. */
+  const myCompanyIds = useMemo(() => new Set(scoped.map((d) => d.companyId)), [scoped]);
+  const openCommits = (commits || []).filter((c) => c && c.status === "open"
+    && (c.ownerId ? c.ownerId === me.id || scopeIds.indexOf(c.ownerId) >= 0
+                  : myCompanyIds.has(c.companyId)));
+  const overdueCommits = openCommits.filter((c) => c.due && c.due < today);
+
+  /* A project nobody owns, nobody dated, or nobody committed to. The three
+     are one question — "is anything actually going to happen here?" — and
+     nextStepState is the app's existing answer to it, reused rather than
+     re-decided so the dashboard and the deal card cannot disagree. */
+  /* Memoised: nextStepState scans the whole task list per deal, so this is an
+     O(open x tasks) pass that was re-running on every keystroke in a filter. */
+  const adrift = useMemo(() => open.filter((d) => {
+    if (!d.ownerId) return true;
+    const ns = nextStepState(d, tasks, deals);
+    return ns.key === "none" || ns.key === "overdue";
+  }), [open, tasks, deals]);
+  const stale = useMemo(() => open.filter((d) => ageDays(d) >= STALE_RED), [open]);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <SectionTitle right={<span className="text-[11px] text-slate-400 font-mono tabular-nums">{period.label}</span>}>
+          Orders, revenue and target
+        </SectionTitle>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          <Stat label="Orders received" value={wonNow.length}
+            sub={(wonNow.length ? fmtINRc(booked) + " · click to see them" : "No order closed in this period")
+              + (undated.length ? " · " + undated.length + " win(s) carry no recorded date and are not counted" : "")}
+            onDrill={wonNow.length ? () => show("Orders received · " + period.label, wonNow, "A deal is an order when it reaches PO. Dated by the PO move, not by when the record was last edited.") : null} />
+
+          <Stat label="Total sales achieved" value={fmtINRc(booked)}
+            sub="Deal value at the time it was won. Not a PO amount — no PO value is captured as a number."
+            hint={undated.length ? undated.length + " won project(s) have no PO move recorded, so they cannot be placed in any period and are excluded here. They are usually projects imported with their history, or won before the move log existed." : ""} />
+
+          <Stat label="Target vs achievement"
+            value={fmtINRc(booked)} of={revTarget ? fmtINRc(revTarget) : "—"}
+            pct={att == null ? 0 : Math.min(100, att * 100)}
+            color={att == null ? "slate" : att >= 0.85 ? "green" : att >= 0.6 ? "amber" : "red"}
+            sub={att == null
+              ? "No revenue target set for the people in view"
+              : Math.round(att * 100) + "% of target · " + (anyPeriodTarget ? "period target" : "standing target, not set per period")} />
+
+          <Stat label="Active pipeline" value={fmtINRc(pipelineValue(scoped))}
+            sub={open.length + " open " + (open.length === 1 ? "project" : "projects") + " — excludes won and lost"}
+            onDrill={open.length ? () => show("Active pipeline", open, "Open projects only: neither won nor lost. This is the one figure not filtered by period — a project is open today regardless of when it last moved.") : null} />
+
+          <Stat label="New leads" value={leadsNow.length}
+            sub={leadsNow.length ? "Created in this period" : "No new project created in this period"}
+            onDrill={leadsNow.length ? () => show("New leads · " + period.label, leadsNow, "Dated by the project's creation. Note createdAt is written by the browser on every save, so a wrong clock moves it.") : null} />
+
+          <Stat label="Won / lost" value={wonNow.length + " / " + lostNow.length}
+            color={lostNow.length > wonNow.length ? "red" : "blue"}
+            sub={conv == null ? "Nothing closed either way" : "Closed this period"}
+            onDrill={(wonNow.length + lostNow.length) ? () => show("Closed · " + period.label, [...wonNow, ...lostNow], "Won and lost together, dated by the move that closed each one.") : null} />
+
+          <Stat label="Conversion rate"
+            value={conv == null ? "—" : Math.round(conv * 100) + "%"}
+            dim={conv == null}
+            pct={conv == null ? null : conv * 100}
+            color={conv == null ? "slate" : conv >= 0.5 ? "green" : conv >= 0.25 ? "amber" : "red"}
+            sub={conv == null
+              ? "No project closed either way in this period"
+              : "Won ÷ decided (" + (wonNow.length + lostNow.length) + "). Adding a new lead does not move this."} />
+
+          <Stat label="Expected closures · 30 days" value={closures.d30.count}
+            sub={closures.d30.count
+              ? fmtINRc(closures.d30.value) + (closures.overdue.count ? " · " + closures.overdue.count + " already overdue" : "")
+              : (closures.overdue.count ? closures.overdue.count + " commitment(s) already overdue" : closures.undated.count + " open with no committed date")}
+            onDrill={closures.d30.count ? () => show("Expected to close within 30 days", scoped.filter((d) => closures.d30.ids.includes(d.id)), "There is no expected-close field on a deal. This is the soonest date somebody actually committed to: the next step, or the earliest open task.") : null} />
+
+          {quotesLive ? (
+            <Stat label="Quotations submitted" value={quotesSent.length}
+              sub={quotesSent.length
+                ? "RFQ links carrying a price. No quote AMOUNT is recorded anywhere."
+                : "No priced RFQ link sent in this period"} />
+          ) : (
+            <NoSource what="Quotations submitted"
+              why="Not captured. An RFQ link records what was offered in its `offer` field, and the screen that creates one leaves that field empty — so no link has ever been marked as carrying a price. This counts by itself once the RFQ screen records an offer." />
+          )}
+
+          <NoSource what="Quotation value"
+            why="No quotation record exists in this database — not one row, ever. The dormant sales.quotes table has never been written to." />
+          <NoSource what="Invoiced revenue"
+            why="No invoice amount, date or payment status exists in core or sales. Invoices can be filed in Drive but carry no figure." />
+        </div>
+      </div>
+
+      <div>
+        <SectionTitle>Growth</SectionTitle>
+        <div className="bg-white border border-slate-200 rounded-xl grid sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-100">
+          <Delta label="Orders" now={wonNow.length} before={wonBefore.length} />
+          <Delta label="Sales value" now={booked} before={bookedBefore} money />
+          <Delta label="New leads" now={leadsNow.length} before={leadsBefore.length} />
+          <Delta label="Lost" now={lostNow.length} before={lostDeals(scoped, prev.from, prev.to).length} />
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1.5">
+          Compared with the period immediately before this one ({prev.label}). Switch the period above to read growth weekly, monthly, quarterly or by financial year.
+        </p>
+      </div>
+
+      <div>
+        <SectionTitle right={sinceScrum ? <span className="text-[11px] text-slate-400">since your scrum on {fmtDate(sinceScrum)}</span> : null}>
+          Needs attention
+        </SectionTitle>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {/* Until the fetch lands, these show a dash. A "0" here reads as
+              "nothing is overdue", which is a measurement nobody has taken
+              yet — the one kind of number the dashboard must not print. */}
+          <Stat label="Overdue commitments"
+            value={commits == null ? "—" : overdueCommits.length}
+            dim={commits == null}
+            color={commits != null && overdueCommits.length ? "red" : "blue"}
+            sub={commits == null ? "Reading the commitment log…" : overdueCommits.length
+              ? "Promised to a client, past their date"
+              : openCommits.length + " open, none overdue"} />
+
+          <Stat label="Stalled projects" value={stale.length}
+            color={stale.length ? "amber" : "blue"}
+            sub={"Nothing has moved for " + STALE_RED + "+ days"}
+            onDrill={stale.length ? () => show("Stalled " + STALE_RED + "+ days", stale, "Days since the last recorded move on the project — the same measure the pipeline board goes amber and red on.") : null} />
+
+          <Stat label="No next action" value={adrift.length}
+            color={adrift.length ? "red" : "blue"}
+            sub="No owner, or no assigned task, or a date already passed"
+            onDrill={adrift.length ? () => show("Projects adrift", adrift, "Open projects with no owner, no assigned task, or an assigned task whose date has passed. Same rule the deal card's red dot uses.") : null} />
+
+          <Stat label="Done since last scrum"
+            value={sessions == null || !sinceScrum ? "—" : doneSince.length}
+            dim={sessions == null || !sinceScrum}
+            sub={sessions == null ? "Reading your scrum history…" : sinceScrum ? "Tasks closed since " + fmtDate(sinceScrum) : "No earlier scrum on record for you"} />
+
+          <Stat label="Missed since last scrum"
+            value={sessions == null || !sinceScrum ? "—" : missedSince.length}
+            dim={sessions == null || !sinceScrum}
+            color={sessions != null && sinceScrum && missedSince.length ? "amber" : "blue"}
+            sub={sessions == null ? "Reading your scrum history…" : sinceScrum ? "Due in that window, still open" : "Needs a previous scrum to compare against"} />
+
+          <Stat label="Hot projects" value={open.filter((d) => phaseOfDeal(d) === "hot").length}
+            sub="Client driving to commercials — the ones to raise first"
+            onDrill={() => show("Hot projects", open.filter((d) => phaseOfDeal(d) === "hot"), "Open projects whose phase is Hot.")} />
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1.5">
+          “Since last scrum” compares against your own previous session; there is no stored snapshot of what was open at the time, so it is derived from task dates.
+          <button className="ml-1 text-blue-600 hover:underline" onClick={() => openTasks("")}>Open My Tasks →</button>
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* ── B. PIPELINE & FUNNEL ──────────────────────────────────────────────────
+   The funnel is Cold → Warm → RFQ → Hot → Won, with Lost beside it: the six
+   buckets the pipeline board already draws and the team already drags cards
+   between. It is not the ten-stage pipeline in src/data/stages.ts, and the
+   note below says so on screen, because those ten stages are real for TASKS
+   and inert for deals — every write to deals.stage is "lead" or "po", so a
+   ten-column funnel would pile every open project into Lead and report eight
+   conversion rates with a zero denominator.                               */
+function DashFunnel({ data, period, scoped, duesByDeal, show, nameOf, compOf, openDeal }) {
+  const { tasks, deals } = data;
+  const rows = funnel(scoped);
+  const maxCount = Math.max(1, ...rows.map((r) => r.count));
+  const conv = stageConversion(scoped);
+  const age = ageing(scoped, undefined);
+  const maxAge = Math.max(1, ...age.map((b) => b.count));
+  const closures = expectedClosures(scoped, duesByDeal, undefined);
+  const lost = lostDeals(scoped, period.from, period.to);
+  const open = useMemo(() => scoped.filter(isOpen), [scoped]);
+  const stale = open.filter((d) => ageDays(d) >= STALE_RED);
+  const byId = (ids) => scoped.filter((d) => ids.includes(d.id));
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <SectionTitle right={<span className="text-[11px] text-slate-400">{scoped.length} projects</span>}>
+          The funnel
+        </SectionTitle>
+        <div className="bg-white border border-slate-200 rounded-xl p-2">
+          {rows.map((r) => (
+            <RowBar key={r.phase} label={phaseLabel(r.phase)} count={r.count} value={r.value}
+              pct={(r.count / maxCount) * 100} color={phaseChip(r.phase) === "slate" ? "slate" : phaseChip(r.phase)}
+              onClick={r.count ? () => show(phaseLabel(r.phase), byId(r.ids), "Every project currently in this phase, under the filters above.") : null} />
+          ))}
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+          These are the six phases the pipeline board uses. The ten-stage pipeline in Admin → Gates applies to <span className="font-medium">tasks</span>, not to projects: no code path moves a project through those stages, so a ten-column funnel here would show every open project sitting in Lead.
+        </p>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div>
+          <SectionTitle>Stage-wise conversion</SectionTitle>
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <table className="w-full text-sm">
+              <thead><tr className="text-left text-[10.5px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-200 bg-slate-50/60">
+                <th className="py-2.5 px-4">Step</th><th className="py-2.5 px-4">Reached</th>
+                <th className="py-2.5 px-4">Went on</th><th className="py-2.5 px-4">Rate</th>
+              </tr></thead>
+              <tbody>
+                {conv.map((c) => (
+                  <tr key={c.from} className="border-b border-slate-100 last:border-0">
+                    <td className="py-2.5 px-4 text-slate-700">{phaseLabel(c.from)} → {phaseLabel(c.to)}</td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600">{c.reached}</td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600">{c.advanced}</td>
+                    <td className="py-2.5 px-4">
+                      {c.rate == null
+                        ? <span className="text-slate-300 text-xs">—</span>
+                        : <span className={cls("font-mono tabular-nums font-semibold", c.rate >= 0.5 ? "text-green-600" : c.rate >= 0.25 ? "text-amber-600" : "text-red-600")}>{Math.round(c.rate * 100)}%</span>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1.5">
+            “Reached” counts a project that has <em>ever</em> entered that phase, from its phase history — so it never falls when a project moves on.
+          </p>
+        </div>
+
+        <div>
+          <SectionTitle>Ageing and stagnation</SectionTitle>
+          <div className="bg-white border border-slate-200 rounded-xl p-2">
+            {age.map((b) => (
+              <RowBar key={b.bucket} label={b.bucket} count={b.count} value={b.value}
+                pct={(b.count / maxAge) * 100}
+                color={b.bucket === "90+ days" ? "red" : b.bucket === "31-90 days" ? "amber" : "green"}
+                onClick={b.count ? () => show("Open " + b.bucket, byId(b.ids), "Days since anything was recorded as moving on the project.") : null} />
+            ))}
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1.5">Open projects only. Measured from the last recorded move.</p>
+        </div>
+      </div>
+
+      <div>
+        <SectionTitle>Expected closures</SectionTitle>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <Stat label="Already overdue" value={closures.overdue.count}
+            color={closures.overdue.count ? "red" : "blue"} dim={!closures.overdue.count}
+            sub={closures.overdue.count ? fmtINRc(closures.overdue.value) : "Nothing has lapsed"}
+            onDrill={closures.overdue.count ? () => show("Commitment already lapsed", byId(closures.overdue.ids), "The soonest date committed to on these projects is in the PAST. They are not forecast into any window — a date that has gone is not a forecast.") : null} />
+          {[["Next 30 days", closures.d30, "green"], ["31–60 days", closures.d60, "blue"], ["61–90 days", closures.d90, "amber"]].map(([l, c, col]) => (
+            <Stat key={l} label={l} value={c.count} color={col}
+              sub={c.count ? fmtINRc(c.value) : "Nothing committed in this window"}
+              onDrill={c.count ? () => show(l, byId(c.ids), "Ordered by the soonest date somebody committed to — the next step, or the earliest open task on the project.") : null} />
+          ))}
+          <Stat label="No committed date" value={closures.undated.count}
+            color={closures.undated.count ? "amber" : "blue"} dim={!closures.undated.count}
+            sub="Open, but nobody has dated anything on it"
+            onDrill={closures.undated.count ? () => show("Open with no committed date", byId(closures.undated.ids), "No next-step date and no open task with a date. These are not forecast into any window — they are simply unknown.") : null} />
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1.5">
+          There is no expected-close field on a project in this database. These windows read the soonest date anybody actually committed to. A date that has already passed is NOT a forecast, so it is shown as overdue rather than counted into the next thirty days, and projects with no date at all are counted separately rather than guessed into a bucket.
+        </p>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div>
+          <SectionTitle right={stale.length ? <Chip color="amber">{stale.length}</Chip> : null}>Overdue and inactive</SectionTitle>
+          {!stale.length
+            ? <Empty icon={Clock} title="Nothing stalled" sub={"Every open project has moved within " + STALE_RED + " days."} />
+            : (
+              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <table className="w-full text-sm">
+                  <thead><tr className="text-left text-[10.5px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-200 bg-slate-50/60">
+                    <th className="py-2.5 px-4">Project</th><th className="py-2.5 px-4">Owner</th><th className="py-2.5 px-4">Value</th><th className="py-2.5 px-4">Idle</th>
+                  </tr></thead>
+                  <tbody>
+                    {[...stale].sort((a, b) => ageDays(b) - ageDays(a)).slice(0, 12).map((d) => (
+                      <tr key={d.id} onClick={() => openDeal(d.id)} className="border-b border-slate-100 last:border-0 hover:bg-blue-50/40 cursor-pointer">
+                        <td className="py-2.5 px-4"><span className="font-medium text-slate-800">{compOf(d.companyId)}</span>{dealProduct(d) ? <span className="text-slate-500"> · {dealProduct(d)}</span> : null}</td>
+                        <td className="py-2.5 px-4 text-slate-600">{nameOf(d.ownerId)}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">{Number(d.value || 0) ? fmtINRc(d.value) : <span className="text-slate-300 text-xs">—</span>}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-red-600 font-semibold">{ageDays(d)}d</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {stale.length > 12 && <p className="px-4 py-2 text-[11px] text-slate-400 border-t border-slate-100">Showing the 12 idlest of {stale.length}.</p>}
+              </div>
+            )}
+        </div>
+
+        <div>
+          <SectionTitle right={lost.length ? <Chip color="red">{lost.length}</Chip> : null}>Lost, and why</SectionTitle>
+          {!lost.length
+            ? <Empty icon={ThumbsDown} title="Nothing lost in this period" sub="Losses are dated by the move that closed them." />
+            : (
+              <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+                {lost.slice(0, 10).map((d) => (
+                  <button key={d.id} onClick={() => openDeal(d.id)} className="w-full text-left px-4 py-3 hover:bg-blue-50/40">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-sm font-medium text-slate-800 truncate">{compOf(d.companyId)}{dealProduct(d) ? " · " + dealProduct(d) : ""}</span>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500 flex-none">{fmtDate(lostAt(d))}{Number(d.value || 0) ? " · " + fmtINRc(d.value) : ""}</span>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-1 line-clamp-2">
+                      {(d.lostInfo && d.lostInfo.summary) || <span className="text-slate-400">No post-mortem recorded.</span>}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            )}
+          <p className="text-[11px] text-slate-400 mt-1.5">
+            Reasons are free prose from the post-mortem, so they cannot be grouped into a chart. A reason taxonomy would need a new field and somebody to choose the list.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── C. QUOTATIONS & ORDERS ────────────────────────────────────────────────
+   The thinnest view, and deliberately so. This database has no quotation
+   record and no order record. sales.quotes and sales.quote_lines exist in
+   Postgres with the right shape — quote_no, subtotal, total, valid_until,
+   status, version — and no line of this application has ever written to
+   them. A PO is captured as one sentence of prose in the Closed-Won note.
+
+   So the real records here are the RFQ links, which ARE written, and the
+   won deals, whose value is the deal's estimate rather than a PO amount.
+   Everything else states its absence. Parsing a rupee figure out of
+   "CLOSED WON. PO #4471, ₹18.5L" would produce a number that looks exactly
+   like a real one and is wrong whenever somebody phrased it differently. */
+function DashQuotes({ data, period, scoped, duesByDeal, show, compOf, nameOf, openDeal }) {
+  const { rfq, companies, deals } = data;
+
+  /* Only the links belonging to projects the reader may see. */
+  const visibleIds = useMemo(() => new Set(scoped.map((d) => d.id)), [scoped]);
+  const visibleCos = useMemo(() => new Set(scoped.map((d) => d.companyId)), [scoped]);
+  const links = useMemo(() => (rfq || []).filter((l) => l
+    && (l.dealId ? visibleIds.has(l.dealId) : visibleCos.has(l.companyId))), [rfq, visibleIds, visibleCos]);
+  const inP = links.filter((l) => inRange(l.createdAt, period.from, period.to));
+
+  const priced = inP.filter((l) => (l.offer || []).some((o) => o && o.kind === "quote"));
+  /* B1. Has this field EVER been written, anywhere? The RFQ creation screen
+     writes `offer: []` and nothing adds to it, so until that changes a count
+     of priced links is a field nobody fills rather than a measurement. */
+  const quotesLive = (rfq || []).some((l) => l && (l.offer || []).some((o) => o && o.kind === "quote"));
+  /* Dated by WHEN THE CLIENT SUBMITTED, not by when the link was created. A
+     link raised in November and filled in this week belongs to this week —
+     dating it by creation put the client's response in the wrong month and
+     made a link raised this month but answered next month vanish from both. */
+  const submitted = links.filter((l) => l.status === "submitted"
+    && inRange(l.submittedAt || l.createdAt, period.from, period.to));
+  const awaiting = links.filter((l) => l.status === "created" || l.status === "opened");
+
+  const wonNow = scoped.filter((d) => isWon(d) && inRange(wonAt(d), period.from, period.to));
+  /* Won, but carrying no PO move row, so there is no date to place them by.
+     They are excluded from every windowed figure — and SAID to be, rather
+     than silently dropped as they were before. */
+  const undated = undatedWins(scoped);
+  const booked = wonValue(scoped, period.from, period.to);
+  const closures = expectedClosures(scoped, duesByDeal, undefined);
+  const byId = (ids) => scoped.filter((d) => ids.includes(d.id));
+
+  /* Repeat business, which IS derivable: a company with more than one won
+     deal. It counts won PROJECTS, not purchase orders — a project carrying
+     three POs is one row — and a project merged away by mergeDeals takes its
+     history with it. Both stated on screen rather than in a comment. */
+  const repeat = useMemo(() => {
+    const byOrg = {};
+    for (const d of scoped) if (isWon(d)) (byOrg[d.companyId] = byOrg[d.companyId] || []).push(d);
+    return Object.entries(byOrg).filter(([, ds]) => ds.length > 1)
+      .map(([orgId, ds]) => ({ orgId, deals: ds.sort((a, b) => (wonAt(a) < wonAt(b) ? -1 : 1)) }))
+      .sort((a, b) => b.deals.length - a.deals.length);
+  }, [scoped]);
+
+  /* Top projects by value. Named for what it is: the brief asked for top
+     quotations by value, and there are no quotation values, so this is the
+     nearest true thing rather than the same chart with a wrong label. */
+  const topOpen = [...scoped.filter(isOpen)].sort((a, b) => Number(b.value || 0) - Number(a.value || 0)).slice(0, 10);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <SectionTitle>RFQs — what the client was actually sent</SectionTitle>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <Stat label="RFQ links raised" value={inP.length}
+            sub={inP.length ? "Sent to clients in this period" : "None sent in this period"} />
+          {quotesLive ? (
+            <Stat label="Carrying a price" value={priced.length}
+              sub="Our closest thing to a quotation submitted" />
+          ) : (
+            <NoSource what="Carrying a price"
+              why="Not captured. The screen that creates an RFQ link leaves its `offer` field empty, so no link has ever been marked as carrying a price. This counts by itself once an offer is recorded." />
+          )}
+          <Stat label="Filled in by the client" value={submitted.length}
+            color={submitted.length ? "green" : "blue"}
+            sub="Requirement received back — dated by when the client submitted it" />
+          <Stat label="Awaiting the client" value={awaiting.length}
+            color={awaiting.length ? "amber" : "blue"}
+            sub="Sent or opened, not yet submitted — all time, not just this period" />
+        </div>
+      </div>
+
+      <div>
+        <SectionTitle>Quotations</SectionTitle>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <NoSource what="Accepted / rejected / pending"
+            why="A quotation has no outcome field because a quotation has no record. The dormant sales.quotes table carries a status column that nothing writes." />
+          <NoSource what="Top 10 quotations by value"
+            why="No quotation amount is stored anywhere. The panel below shows the largest open projects by deal value instead, which is a different measure and labelled as one." />
+          <NoSource what="Quotation → order conversion"
+            why="Needs a quotation count with outcomes. Won ÷ decided projects is on the Sales overview as the project conversion rate." />
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+          These three fill in by themselves the day quotations become records. Nothing here is estimated from the prose in a Closed-Won note: a figure parsed out of a sentence looks exactly like a measured one and is wrong the first time somebody words it differently.
+        </p>
+      </div>
+
+      <div>
+        <SectionTitle>Orders</SectionTitle>
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <Stat label="Confirmed orders" value={wonNow.length}
+            sub={(wonNow.length ? "Reached PO in this period" : "None in this period")
+              + (undated.length ? " · " + undated.length + " undated win(s) excluded" : "")}
+            onDrill={wonNow.length ? () => show("Confirmed orders · " + period.label, wonNow, "Projects that reached PO, dated by that move.") : null} />
+          <Stat label="Order value" value={fmtINRc(booked)}
+            sub="Deal value at the win. The PO's own amount is prose, not a number." />
+          <Stat label="Expected PO · 30 days" value={closures.d30.count}
+            sub={closures.d30.count
+              ? fmtINRc(closures.d30.value) + (closures.overdue.count ? " · " + closures.overdue.count + " already overdue" : "")
+              : "Nothing dated inside 30 days"}
+            onDrill={closures.d30.count ? () => show("PO expected within 30 days", byId(closures.d30.ids), "From the soonest committed date on the project, not from a forecast field.") : null} />
+          <Stat label="Repeat customers" value={repeat.length}
+            sub={repeat.length ? repeat.reduce((s, r) => s + r.deals.length - 1, 0) + " repeat orders across them" : "No company has won twice yet"} />
+        </div>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div>
+          <SectionTitle>Largest open projects</SectionTitle>
+          {!topOpen.length
+            ? <Empty icon={Receipt} title="No open projects" sub="Nothing open under the current filters." />
+            : (
+              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <table className="w-full text-sm">
+                  <thead><tr className="text-left text-[10.5px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-200 bg-slate-50/60">
+                    <th className="py-2.5 px-4">Company</th><th className="py-2.5 px-4">Phase</th><th className="py-2.5 px-4">Value</th><th className="py-2.5 px-4">Owner</th>
+                  </tr></thead>
+                  <tbody>
+                    {topOpen.map((d) => (
+                      <tr key={d.id} onClick={() => openDeal(d.id)} className="border-b border-slate-100 last:border-0 hover:bg-blue-50/40 cursor-pointer">
+                        <td className="py-2.5 px-4"><span className="font-medium text-slate-800">{compOf(d.companyId)}</span>{dealProduct(d) ? <span className="text-slate-500"> · {dealProduct(d)}</span> : null}</td>
+                        <td className="py-2.5 px-4"><Chip color={phaseChip(phaseOfDeal(d))}>{phaseLabel(phaseOfDeal(d))}</Chip></td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">{Number(d.value || 0) ? fmtINRc(d.value) : <span className="text-slate-300 text-xs">—</span>}</td>
+                        <td className="py-2.5 px-4 text-slate-600">{nameOf(d.ownerId)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          <p className="text-[11px] text-slate-400 mt-1.5">By deal value, which is an estimate — not a quoted price.</p>
+        </div>
+
+        <div>
+          <SectionTitle>Repeat business</SectionTitle>
+          {!repeat.length
+            ? <Empty icon={Building2} title="No repeat orders yet" sub="A company appears here once it has won a second project." />
+            : (
+              <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+                {repeat.slice(0, 10).map((r) => (
+                  <div key={r.orgId} className="px-4 py-3 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-slate-800 truncate">{compOf(r.orgId)}</p>
+                      <p className="text-[11px] text-slate-500">first won {fmtDate(wonAt(r.deals[0]))} · latest {fmtDate(wonAt(r.deals[r.deals.length - 1]))}</p>
+                    </div>
+                    <Chip color="green">{r.deals.length} won</Chip>
+                  </div>
+                ))}
+              </div>
+            )}
+          <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+            Counts won <span className="font-medium">projects</span> per company, not purchase orders — a project carrying several POs is one row here, because only the project is recorded.
+          </p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── D. TEAM PERFORMANCE ───────────────────────────────────────────────────
+   One row per salesperson, over the same filtered book as every other view.
+
+   Attribution is ownerId. A project whose SECONDARY owner is this person is
+   counted in its own column and never added to the same totals, because
+   adding both is exactly how a team total comes to exceed the pipeline total
+   it is meant to break down.
+
+   It does not replace the Performance module: that screen holds the standing
+   KPI targets, the training score and the work-log discipline score, and goes
+   on holding them. This is the same people measured against the deal book,
+   over any period, side by side.                                          */
+/* Setting a revenue target for ONE named period. Deliberately separate from
+   the Performance module's KpiModal, which owns the standing target set that
+   every other screen reads: this writes period rows and cannot touch
+   "default" — savePeriodTargets refuses that key outright.
+
+   Only the revenue metric, on purpose. The brief asks for target versus
+   achievement, and revenue is the only KPI the dashboard measures over an
+   arbitrary period; the other six are counted by calendar month and already
+   have a standing target on the Performance screen. Adding period rows for
+   metrics nobody compares over a period would be six more numbers to keep
+   true for no reader. */
+function PeriodTargetModal({ team, period, current, standing, onClose, onSaved }) {
+  const [vals, setVals] = useState(() => Object.fromEntries(team.map((u) => {
+    const t = targetFor(current, standing, u.id, period.key, "revenue");
+    return [u.id, t.source === "period" ? String(t.value) : ""];
+  })));
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const apply = async () => {
+    setBusy(true); setErr("");
+    const byPerson = {};
+    for (const u of team) {
+      const raw = String(vals[u.id] || "").trim();
+      if (raw === "") continue; // left blank = fall back to the standing target
+      const n = Number(raw.replace(/[^0-9.]/g, ""));
+      if (!isFinite(n) || n < 0) { setErr("“" + raw + "” is not a number."); setBusy(false); return; }
+      byPerson[u.id] = { revenue: n };
+    }
+    const okd = await savePeriodTargets(period.key, byPerson);
+    setBusy(false);
+    if (!okd) { setErr("Could not save. The period targets table refused the write — tell an admin."); return; }
+    onSaved();
+    onClose();
+  };
+
+  return (
+    <Modal wide title={"Revenue target · " + period.label} onClose={onClose}
+      footer={<>
+        <Btn kind="ghost" onClick={onClose}>Cancel</Btn>
+        <Btn kind="primary" disabled={busy} onClick={apply}>
+          {busy ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />} Save target
+        </Btn>
+      </>}>
+      <p className="text-xs text-slate-500 mb-3 leading-relaxed">
+        A target for this period only, in rupees. Leave a row blank to keep using that person&rsquo;s standing target from the Performance screen — nothing here overwrites it.
+        Period key <span className="font-mono text-[11px]">{period.key}</span>.
+      </p>
+      {err && <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 mb-3">{err}</p>}
+      <div className="space-y-2">
+        {team.map((u) => {
+          const st = targetFor({}, standing, u.id, period.key, "revenue");
+          return (
+            <div key={u.id} className="flex items-center gap-3">
+              <Avatar name={u.name} size="sm" />
+              <span className="text-sm text-slate-700 flex-1 min-w-0 truncate">{u.name}</span>
+              <span className="text-[11px] text-slate-400 font-mono tabular-nums flex-none w-28 text-right">
+                {st.value ? "standing " + fmtINRc(st.value) : "no standing target"}
+              </span>
+              <Input value={vals[u.id]} inputMode="numeric" placeholder="—"
+                onChange={(e) => setVals((p) => ({ ...p, [u.id]: e.target.value }))}
+                className="w-32 font-mono tabular-nums" />
+            </div>
+          );
+        })}
+      </div>
+    </Modal>
+  );
+}
+
+function DashTeam({ me, data, period, prev, scoped, visible, scopeIds, show, nameOf, compOf, commits, sessions, openDeal, reloadTargets }) {
+  const { users, kpis, touches, rfq } = data;
+  const [setTargets, setSetTargets] = useState(false);
+
+  const team = useMemo(() => users
+    .filter((u) => u.active !== false && scopeIds.includes(u.id) && u.role !== "finance")
+    .sort((a, b) => (a.name || "").localeCompare(b.name || "")), [users, scopeIds]);
+  const ids = team.map((u) => u.id);
+  /* canSetTargets(me, u) asks "may I set a target FOR u", and nobody may set
+     their own — so asking it about yourself is always false. The button
+     belongs to whoever may set one for somebody in view, and the modal lists
+     exactly those people. */
+  const settable = useMemo(() => team.filter((u) => canSetTargets(me, u)), [team, me.role, me.dept]);
+
+  /* "Supporting" is counted off the VISIBILITY set, not the filtered one.
+     B3 rightly narrowed the salesperson filter to the owner, so that money is
+     never credited twice — but `scoped` is also what builds this table, and
+     with the filter on a person, no deal they merely SUPPORT survives it.
+     Their supporting count then read 0 on the one view that had singled them
+     out, while reading 3 with no filter. The owned figures follow the filter;
+     the support figure follows what exists. */
+  const rows = useMemo(() => {
+    const r = perPerson(scoped, ids, period.from, period.to);
+    const all = perPerson(visible || scoped, ids, period.from, period.to);
+    for (const id of ids) if (r[id] && all[id]) r[id].supporting = all[id].supporting;
+    return r;
+  }, [scoped, visible, ids.join(","), period.key]);
+  const before = useMemo(() => perPerson(scoped, ids, prev.from, prev.to), [scoped, ids.join(","), prev.key]);
+
+  /* The month-bucketed activity metrics. They are monthly by construction —
+     actualsForId has always bucketed by a "YYYY-MM" prefix — so for any
+     period that is not a single month this reads the period's OPENING month
+     and the header says which. Pretending otherwise would be the easiest
+     wrong number on the whole screen. */
+  const monthPrefix = period.from.slice(0, 7);
+  const spansOneMonth = period.from.slice(0, 7) === period.to.slice(0, 7);
+  const acts = useMemo(() => Object.fromEntries(
+    ids.map((id) => [id, activityActuals(id, touches, rfq, monthPrefix)])), [ids.join(","), touches, rfq, monthPrefix]);
+
+  const overdueByOwner = useMemo(() => {
+    const out = {};
+    for (const c of commits || []) {
+      if (!c || c.status !== "open" || !c.due || c.due >= todayIST()) continue;
+      out[c.ownerId] = (out[c.ownerId] || 0) + 1;
+    }
+    return out;
+  }, [commits]);
+
+  const scrumByPerson = useMemo(() => {
+    const out = {};
+    for (const s of sessions || []) {
+      if (!s) continue;
+      const r = out[s.personId] || { days: 0, onTime: 0 };
+      r.days++; if (s.onTime) r.onTime++;
+      out[s.personId] = r;
+    }
+    return out;
+  }, [sessions]);
+
+  const maxWon = Math.max(1, ...team.map((u) => rows[u.id].wonValue));
+  const totalOwned = team.reduce((s, u) => s + rows[u.id].ownedValue, 0);
+
+  /* Six months of booked value for the whole team in view — the only trend
+     the data supports without a stored target history. Bars, not a line:
+     this codebase has no SVG and no charting library, and a bar is the idiom
+     its dark theme already knows how to recolour. */
+  const trend = useMemo(() => {
+    const out = [];
+    for (let i = 5; i >= 0; i--) {
+      const anchor = new Date();
+      anchor.setDate(1); anchor.setMonth(anchor.getMonth() - i);
+      const p = periodOf("month", localISO(anchor));
+      out.push({ key: p.key, label: p.label.split(" ")[0].slice(0, 3), value: wonValue(scoped, p.from, p.to), p });
+    }
+    return out;
+  }, [scoped]);
+  const maxTrend = Math.max(1, ...trend.map((t) => t.value));
+
+  if (!team.length) return <Empty icon={Users} title="Nobody in view" sub="Widen the scope above, or ask an admin to put people on the sales roster." />;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <SectionTitle right={
+          settable.length
+            ? <Btn kind="ghost" size="sm" onClick={() => setSetTargets(true)}><Target size={12} /> Set target for {period.label}</Btn>
+            : <span className="text-[11px] text-slate-400">{period.label}</span>
+        }>
+          Target versus achievement
+        </SectionTitle>
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead><tr className="text-left text-[10.5px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-200 bg-slate-50/60">
+                <th className="py-2.5 px-4">Person</th>
+                <th className="py-2.5 px-4">Achieved / target</th>
+                <th className="py-2.5 px-4">Orders</th>
+                <th className="py-2.5 px-4">Leads</th>
+                <th className="py-2.5 px-4">Pipeline</th>
+                <th className="py-2.5 px-4">Meetings</th>
+                <th className="py-2.5 px-4">RFQs</th>
+                <th className="py-2.5 px-4">Quotes</th>
+                <th className="py-2.5 px-4">Win rate</th>
+                <th className="py-2.5 px-4">Cycle</th>
+                <th className="py-2.5 px-4">Overdue</th>
+              </tr></thead>
+              <tbody>
+                {team.map((u) => {
+                  const r = rows[u.id];
+                  const t = targetFor(data.targetsByPeriod || {}, kpis, u.id, period.key, "revenue");
+                  const att = attainment(r.wonValue, t.value);
+                  const col = att == null ? "slate" : att >= 0.85 ? "green" : att >= 0.6 ? "amber" : "red";
+                  const a = acts[u.id] || { meetings: 0, rfqs: 0, quotes: 0 };
+                  const od = overdueByOwner[u.id] || 0;
+                  const owned = scoped.filter((d) => d.ownerId === u.id);
+                  return (
+                    <tr key={u.id} className="border-b border-slate-100 last:border-0 hover:bg-slate-50/60">
+                      <td className="py-2.5 px-4">
+                        <div className="flex items-center gap-2">
+                          <Avatar name={u.name} size="sm" />
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-800 truncate">{u.name}</p>
+                            <p className="text-[10.5px] text-slate-400">{roleLabel(u.role)}{r.supporting ? " · supporting " + r.supporting : ""}</p>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4">
+                        <p className="font-mono tabular-nums text-slate-800">{fmtINRc(r.wonValue)}<span className="text-slate-400 text-xs"> / {t.value ? fmtINRc(t.value) : "—"}</span></p>
+                        <div className="w-24 mt-1"><Bar pct={att == null ? 0 : Math.min(100, att * 100)} color={col} /></div>
+                        <p className="text-[10.5px] text-slate-400 mt-0.5">{att == null ? "no target set" : Math.round(att * 100) + "%" + (t.source === "standing" ? " · standing" : "")}</p>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">{r.won || <span className="text-slate-300 text-xs">—</span>}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">{r.leads || <span className="text-slate-300 text-xs">—</span>}</td>
+                      <td className="py-2.5 px-4">
+                        <button onClick={() => show(u.name + " · open pipeline", owned.filter(isOpen), "Projects this person owns outright. Projects where they are the secondary owner are counted as “supporting” and are deliberately not added here.")}
+                          className="font-mono tabular-nums text-slate-700 hover:text-blue-700 hover:underline">{r.openValue ? fmtINRc(r.openValue) : "—"}</button>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">{a.meetings || <span className="text-slate-300 text-xs">—</span>}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">{a.rfqs || <span className="text-slate-300 text-xs">—</span>}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-700">{a.quotes || <span className="text-slate-300 text-xs">—</span>}</td>
+                      <td className="py-2.5 px-4">
+                        {r.winRate == null ? <span className="text-slate-300 text-xs">—</span>
+                          : <span className={cls("font-mono tabular-nums font-semibold", r.winRate >= 0.5 ? "text-green-600" : r.winRate >= 0.25 ? "text-amber-600" : "text-red-600")}>{Math.round(r.winRate * 100)}%</span>}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600">{r.cycleDays == null ? <span className="text-slate-300 text-xs">—</span> : r.cycleDays + "d"}</td>
+                      <td className="py-2.5 px-4">{od ? <Chip color="red">{od}</Chip> : <span className="text-slate-300 text-xs">—</span>}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+          Orders, leads, win rate and cycle follow the period above. Meetings, RFQs and quotes are counted by calendar month{spansOneMonth ? "" : <span className="text-amber-600 font-medium"> — showing {monthPrefix}, the opening month of this period</span>}.
+          Win rate is wins ÷ decided, so a new lead never moves it. Cycle is creation to PO, averaged over this period's wins only.
+        </p>
+      </div>
+
+      <div className="grid gap-4 lg:grid-cols-2">
+        <div>
+          <SectionTitle>Share of the book</SectionTitle>
+          <div className="bg-white border border-slate-200 rounded-xl p-2">
+            {team.map((u) => (
+              <RowBar key={u.id} label={u.name}
+                pct={totalOwned ? (rows[u.id].ownedValue / totalOwned) * 100 : 0}
+                color="blue"
+                right={<>{rows[u.id].owned} · {fmtINRc(rows[u.id].ownedValue)}</>}
+                onClick={rows[u.id].owned ? () => show(u.name + " · every project owned", scoped.filter((d) => d.ownerId === u.id), "Won, lost and open together — the whole book this person owns under the current filters.") : null} />
+            ))}
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1.5">Every project owned, by value. These shares add to the whole book exactly once.</p>
+        </div>
+
+        <div>
+          <SectionTitle>Booked value, last six months</SectionTitle>
+          <div className="bg-white border border-slate-200 rounded-xl p-4">
+            <div className="flex items-end gap-2 h-32">
+              {trend.map((t) => (
+                <button key={t.key} onClick={() => t.value && show("Won in " + t.p.label, scoped.filter((d) => isWon(d) && inRange(wonAt(d), t.p.from, t.p.to)), "Dated by the PO move.")}
+                  className="flex-1 flex flex-col items-center justify-end h-full group">
+                  <span className="text-[10px] font-mono tabular-nums text-slate-400 mb-1 opacity-0 group-hover:opacity-100 transition">{t.value ? fmtINRc(t.value) : ""}</span>
+                  <div className={cls("w-full rounded-t transition-all", t.value ? "bg-blue-500 group-hover:bg-blue-600" : "bg-slate-200")}
+                    style={{ height: Math.max(2, (t.value / maxTrend) * 100) + "%" }} />
+                  <span className="text-[10.5px] text-slate-500 mt-1">{t.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1.5">
+            Achievement only. There is no history of what each month's target was — targets have never been dated, so a past target cannot be recovered.
+          </p>
+        </div>
+      </div>
+
+      {sessions != null && Object.keys(scrumByPerson).length > 0 && (
+        <div>
+          <SectionTitle right={<span className="text-[11px] text-slate-400">last 30 days</span>}>Scrum discipline</SectionTitle>
+          <div className="bg-white border border-slate-200 rounded-xl p-2">
+            {team.filter((u) => scrumByPerson[u.id]).map((u) => {
+              const s = scrumByPerson[u.id];
+              const pct = s.days ? (s.onTime / s.days) * 100 : 0;
+              return (
+                <RowBar key={u.id} label={u.name} pct={pct}
+                  color={pct >= 80 ? "green" : pct >= 50 ? "amber" : "red"}
+                  right={<>{s.onTime}/{s.days} on time</>} />
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1.5">Sessions recorded in the last 30 days, against the 10:30 IST cut-off the scrum panel already applies. People with no session recorded are not listed.</p>
+        </div>
+      )}
+
+      {setTargets && (
+        <PeriodTargetModal team={settable} period={period}
+          current={data.targetsByPeriod || {}} standing={kpis}
+          onClose={() => setSetTargets(false)}
+          onSaved={() => { if (reloadTargets) reloadTargets(); }} />
+      )}
+    </div>
+  );
+}
+
 function PipelineView({ me, data, saveDeals, saveCompanies, saveTasks, openCompany, openDealId, clearOpenDeal, openTasks }) {
   // `tasks` is here because the board's commitment state reads them — an
   // assigned task is what makes a deal committed, on the card as in the room.
@@ -5094,7 +6452,7 @@ function PerformanceView({ me, data, saveKpis, saveTrainings, saveWorklogs, fixN
 }
 
 function TeamTable({ me, data, team, onPick }) {
-  const { users, companies, deals, kpis, trainings, worklogs } = data;
+  const { users, companies, deals, kpis, trainings, worklogs, touches, rfq } = data;
   return (
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden mb-4">
       <div className="px-4 py-2 border-b border-slate-200 flex items-center gap-2">
@@ -5117,7 +6475,7 @@ function TeamTable({ me, data, team, onPick }) {
             {team.map((u) => {
               const h = healthOf(u, data);
               const hc = healthColor(h);
-              const pace = kpiPace(u, users, companies, deals, kpis);
+              const pace = kpiPace(u, users, companies, deals, kpis, touches, rfq);
               const missed = disciplineScore(u.id, worklogs).missed.length;
               const od = trainingScore(u.id, trainings).overdue.length;
               return (
@@ -5139,18 +6497,18 @@ function TeamTable({ me, data, team, onPick }) {
 }
 
 function KpiTab({ me, viewUser, data, saveKpis, goFix }) {
-  const { users, companies, deals, kpis } = data;
+  const { users, companies, deals, kpis, touches, rfq } = data;
   const [editTargets, setEditTargets] = useState(false);
   if (viewUser.role === "admin" || viewUser.role === "finance") {
     return <Empty icon={TrendingUp} title="No KPI targets for this role" sub="Pick a team member above to review their numbers." />;
   }
   const t = kpis[viewUser.id];
   const mk = monthKey();
-  const a = actualsForUser(viewUser, users, companies, deals, mk);
+  const a = actualsForUser(viewUser, users, companies, deals, mk, touches, rfq);
   const now = new Date();
   const dim = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
   const frac = Math.max(0.05, now.getDate() / dim);
-  const pace = kpiPace(viewUser, users, companies, deals, kpis);
+  const pace = kpiPace(viewUser, users, companies, deals, kpis, touches, rfq);
   const alarm = pace != null && pace < 0.6;
   const items = fixNowItems(viewUser, data);
   const setterAllowed = canSetTargets(me, viewUser);
@@ -7796,6 +9154,10 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
     loadTouches(c.id).then(setTouches).catch(() => setTouches([]));
     loadCommitments(c.id).then(setCommits).catch(() => {});
   };
+  /* A2. The app-level log is what the Performance KPI counts, so a touch
+     written here has to reach it. This is the WRITE path only — reload() runs
+     on every company open and a full-table read does not belong there. */
+  const reloadAll = () => { reload(); if (data.refreshTouches) data.refreshTouches(); };
   useEffect(() => { reload(); }, [c.id]);
 
   /* ── REMOVING A LOG ENTRY ───────────────────────────────────────────────
@@ -7824,6 +9186,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
     const okd = await deleteTouch(t.id);
     setDeleting("");
     if (!okd) { setDelErr("Could not delete that entry — nothing was removed. Check the connection and try again."); reload(); }
+    else if (data.refreshTouches) data.refreshTouches();   // A2: a removed duplicate must leave the KPI too
   };
 
   // ── email intake: two boxes. WHAT to fetch (a plain-language brief) and
@@ -7871,7 +9234,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
           title: td.title, details: "From the client's email", due: td.due || todayStr(), source: "comms" })), ...tasks]);
       }
       setFetchMsg("Filed " + (v.touches || []).length + " email(s) on the record" + ((v.todos || []).length ? ", raised " + v.todos.length + " to-do(s)" : "") + (v.dropped ? " · " + v.dropped + " unrelated dropped." : "."));
-      reload();
+      reloadAll();
     } catch (e) { setFetchMsg("Fetch failed — try again."); }
     setFetching(false);
   };
@@ -8000,7 +9363,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
           // Never again fall through in silence.
           touch.ai = {};
           await saveTouch(touch);
-          clearComposer(); reload(); setBusy(false);
+          clearComposer(); reloadAll(); setBusy(false);
           setErr("The note is filed, but the write-up came back unreadable — press “run the write-up” on it below to try again.");
           return;
         }
@@ -8017,7 +9380,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
     }
     await saveTouch(touch);
     clearComposer();
-    reload(); setBusy(false);
+    reloadAll(); setBusy(false);
   };
 
   /* Approval. Everything the sheet still has ticked gets written, in one
@@ -8106,7 +9469,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
     } catch (e) { setErr("Some of the write-up did not save — the note itself is filed."); }
     await saveTouch(touch);
     clearComposer();
-    reload(); setBusy(false);
+    reloadAll(); setBusy(false);
   };
 
   const closeCommit = async (cm, status) => {
@@ -8163,7 +9526,7 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
     <Modal title="Tasks from this conversation" onClose={() => setReview(null)} wide
       footer={<>
         <Btn onClick={() => { const { touch } = review; touch.dealId = review.dealId || "";
-          saveTouch(touch).then(() => { setReview(null); clearComposer(); reload(); }); }}>
+          saveTouch(touch).then(() => { setReview(null); clearComposer(); reloadAll(); }); }}>
           Just file the note
         </Btn>
         <Btn kind="primary" disabled={!reviewOn} onClick={() => applyReview(review)}>

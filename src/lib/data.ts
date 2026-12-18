@@ -61,6 +61,27 @@ const degraded = new Set<string>();
 // forgets what you enter.
 export const schemaGaps = new Set<string>();
 
+/* ─── A1. WHICH END OF A LONG LOG GETS KEPT ────────────────────────────────
+   PostgREST truncates an unbounded select, and the cut falls at the END of
+   the ordered result. These three logs were ordered `.order("at")` — ASCENDING
+   — so the rows that got thrown away were the NEWEST ones: exactly the rows
+   every current-month figure is made of.
+
+   While the only consumer was company-note prose that nobody scrolled to the
+   bottom of, this was invisible. It stopped being invisible when the touch log
+   began feeding the Performance module's "Meetings held" and the move log
+   began dating wins: past the cut, a real meeting count reads 0 and a real PO
+   reads as no order, with nothing on screen to say the data was trimmed.
+
+   So: ask for the newest rows explicitly, with a ceiling well above the
+   default, then hand them back OLDEST-FIRST, which is the order every existing
+   consumer already expects. Nothing downstream changes except which end of a
+   very long log survives.                                                   */
+const LOG_CEILING = 20000;
+
+const newestFirstThenAscending = (q: any, label: string) =>
+  rows(q.limit(LOG_CEILING), label).then((r: any[]) => (r || []).slice().reverse());
+
 /* ---------- load ---------- */
 
 // Everything the app needs, in its existing shapes. One round of parallel
@@ -77,9 +98,13 @@ export async function loadWorkspace() {
     rows(tbl(supabase, "orgs").select("*"), "orgs"),
     tbl(supabase, "contacts").select("*").then((r: any) => r.data || []),
     rows(tbl(supabase, "org_detail").select("*"), "org_detail"),
-    rows(tbl(supabase, "org_activities").select("*").order("at"), "org_activities"),
+    newestFirstThenAscending(
+      tbl(supabase, "org_activities").select("*").order("at", { ascending: false }),
+      "org_activities"),
     rows(tbl(supabase, "deals").select("*"), "deals"),
-    rows(tbl(supabase, "deal_moves").select("*").order("at"), "deal_moves"),
+    newestFirstThenAscending(
+      tbl(supabase, "deal_moves").select("*").order("at", { ascending: false }),
+      "deal_moves"),
     rows(tbl(supabase, "targets").select("*").eq("period", TARGET_PERIOD), "targets"),
     rows(tbl(supabase, "trainings").select("*"), "trainings"),
     rows(tbl(supabase, "work_updates").select("*"), "work_updates"),
@@ -97,8 +122,9 @@ export async function loadWorkspace() {
     // 23-pipeline-brain.sql tables — degrade to empty until the migration runs.
     tbl(supabase, "deal_stages").select("*").order("seq")
       .then((r: any) => { if (r.error) degraded.add("deal_stages"); return r.data || []; }),
-    tbl(supabase, "temperature_moves").select("*").order("at")
-      .then((r: any) => r.data || []),
+    tbl(supabase, "temperature_moves").select("*")
+      .order("at", { ascending: false }).limit(LOG_CEILING)
+      .then((r: any) => (r.data || []).slice().reverse()),
     tbl(supabase, "rfq_links").select("*").order("created_at", { ascending: false })
       .then((r: any) => r.data || []),
   ]);
@@ -322,12 +348,22 @@ export async function loadWorkspace() {
   // writes go through sales.upsert_contact (32-deal-contacts.sql).
   const contactsOut = contacts.map(contactOut);
 
+  /* The touch log, as rows rather than as prose.
+     loadWorkspace has always fetched every org_activities row — it is one of
+     the parallel selects above — and then thrown the structure away, keeping
+     only `{at, by, text}` flattened into each company's notes. That discarded
+     `kind`, `direction` and `occurred_at`, which is precisely what a report
+     needs: "meetings held in December by Amit" is unanswerable from a note
+     string. Returning the rows as well costs NO extra query. Notes stay
+     exactly as they were, so nothing that reads them changes. */
+  const touchesOut = activities.filter((a: any) => a && a.kind !== "note").map(touchOut);
+
   return {
     users, companies, deals: dealsOut, kpis, trainings: trainingsOut,
     worklogs: worklogsOut, knowledge: knowledgeOut, expenses: expensesOut,
     scrums: scrumsOut, memory: memoryOut, gates: gatesOut,
     tasks: tasksOut, llds: lldsOut, questionSets: qsetsOut, requests: requestsOut,
-    rfq: rfqOut, corePeople, contacts: contactsOut,
+    rfq: rfqOut, corePeople, contacts: contactsOut, touches: touchesOut,
   };
 }
 
@@ -906,6 +942,53 @@ export async function upsertScrumSession(s: any): Promise<any | null> {
   return data ? sessionOut(data) : null;
 }
 
+/* ─── TARGETS FOR A NAMED PERIOD ───────────────────────────────────────────
+   sales.targets is keyed (person_id, period, metric) and this app has only
+   ever written the single literal "default" — one standing target per person
+   applied to every month, overwritten in place, with no record of what last
+   month's target was.
+
+   Period rows need NO migration: the unique key already allows them, and
+   "default" keeps meaning what it has always meant. The standing target
+   stays the fallback, so the Performance module is untouched and a person
+   with no period row is not suddenly reported as having no target.
+
+   `period` here is a dashboard period key — "2027-01", "2027-Q1", "FY26-27",
+   "2027" — and the one value that is NOT allowed is "default", which would
+   silently rewrite the standing target that every other screen reads.      */
+
+export async function loadPeriodTargets(): Promise<Record<string, Record<string, Record<string, number>>>> {
+  const { data, error } = await tbl(supabase, "targets")
+    .select("*").neq("period", TARGET_PERIOD);
+  if (error) { console.error("loadPeriodTargets", error.message); return {}; }
+  const out: Record<string, Record<string, Record<string, number>>> = {};
+  for (const r of data || []) {
+    const per = (out[r.period] = out[r.period] || {});
+    const who = (per[r.person_id] = per[r.person_id] || {});
+    who[r.metric] = Number(r.target || 0);
+  }
+  return out;
+}
+
+export async function savePeriodTargets(
+  period: string, byPerson: Record<string, Record<string, number>>
+): Promise<boolean> {
+  if (!period || period === TARGET_PERIOD) {
+    console.error("savePeriodTargets: refusing to write the standing target set");
+    return false;
+  }
+  const rowsIn: any[] = [];
+  for (const [personId, metrics] of Object.entries(byPerson || {})) {
+    for (const [metric, target] of Object.entries(metrics || {})) {
+      rowsIn.push({ person_id: personId, period, metric, target: Number(target || 0) });
+    }
+  }
+  if (!rowsIn.length) return true;
+  const { error } = await tbl(supabase, "targets")
+    .upsert(rowsIn, { onConflict: "person_id,period,metric" });
+  return ok(error, "savePeriodTargets");
+}
+
 export async function syncKpis(kpis: Record<string, Record<string, number>>): Promise<boolean> {
   const rowsIn: any[] = [];
   for (const [personId, metrics] of Object.entries(kpis || {})) {
@@ -1107,17 +1190,25 @@ export async function loadAllIdeas(): Promise<any[]> {
 // Client touches — every call, mail, WhatsApp, meeting or visit with a
 // client, and the promises made in them. org_activities is the touch log;
 // kind='note' rows stay the internal activity feed and are filtered out here.
+/* One mapping for a touch row, used by every reader of org_activities.
+   It was written inline inside loadTouches; the workspace now returns the
+   same rows for the dashboard, and two copies of this shape would drift the
+   first time a column was added. Note `at` is occurred_at — WHEN IT HAPPENED,
+   which is what a report must bucket by — while loggedAt is when somebody
+   typed it. Back-dating a call a week later moves it in every count here. */
+export const touchOut = (a: any) => ({
+  id: a.id, companyId: a.org_id, kind: a.kind, direction: a.direction,
+  subject: a.subject || "", body: a.body || "", contactName: a.contact_name || "",
+  at: a.occurred_at || a.at, loggedAt: a.at, author: a.author_id,
+  dealId: a.deal_id || "", meetingId: a.meeting_id || "",
+  link: a.link || "", driveFile: a.drive_file || "", source: a.source || "manual",
+  ai: a.ai || {},
+});
+
 export async function loadTouches(orgId: string): Promise<any[]> {
   const { data } = await tbl(supabase, "org_activities").select("*")
     .eq("org_id", orgId).neq("kind", "note").order("occurred_at", { ascending: false });
-  return (data || []).map((a: any) => ({
-    id: a.id, companyId: a.org_id, kind: a.kind, direction: a.direction,
-    subject: a.subject || "", body: a.body || "", contactName: a.contact_name || "",
-    at: a.occurred_at || a.at, loggedAt: a.at, author: a.author_id,
-    dealId: a.deal_id || "", meetingId: a.meeting_id || "",
-    link: a.link || "", driveFile: a.drive_file || "", source: a.source || "manual",
-    ai: a.ai || {},
-  }));
+  return (data || []).map(touchOut);
 }
 /* The same log, unfiltered by company and bounded: what the whole team has
    actually done with clients lately. The assistants were answering "what is
@@ -1128,14 +1219,29 @@ export async function loadTouches(orgId: string): Promise<any[]> {
 export async function loadRecentTouches(limit = 150): Promise<any[]> {
   const { data } = await tbl(supabase, "org_activities").select("*")
     .neq("kind", "note").order("occurred_at", { ascending: false }).limit(limit);
-  return (data || []).map((a: any) => ({
-    id: a.id, companyId: a.org_id, kind: a.kind, direction: a.direction,
-    subject: a.subject || "", body: a.body || "", contactName: a.contact_name || "",
-    at: a.occurred_at || a.at, loggedAt: a.at, author: a.author_id,
-    dealId: a.deal_id || "", meetingId: a.meeting_id || "",
-    link: a.link || "", driveFile: a.drive_file || "", source: a.source || "manual",
-    ai: a.ai || {},
-  }));
+  return (data || []).map(touchOut);     // one shape, not a second copy of it
+}
+
+/* A2. The whole touch log, newest-first and bounded, mapped through the same
+   touchOut as every other reader.
+
+   loadWorkspace fetches this once at sign-in. That was fine while the log only
+   fed company-note prose, which nobody expects to update without a reload. It
+   stopped being fine when the log began feeding the Performance module's
+   "Meetings held": a meeting logged at 11:00 did not reach the reader's own
+   KPI until a full browser reload, and a dept head saw the stale figure for
+   every agent on the team. This is what refreshes it in place. */
+export async function loadAllTouches(): Promise<any[]> {
+  /* Deliberately the SAME shape loadWorkspace produces: same note filter, same
+     ordering key, same direction. They are two producers of one piece of
+     state (`touches` in App), and when they disagreed the first touch anybody
+     logged swapped one population for the other — every KPI figure stepping
+     with no visible cause. Ordered by `at`, oldest-first, like the workspace
+     copy; `occurred_at` is what a REPORT buckets by, but `at` is what the row
+     cap must cut on, or a back-dated entry would evict a newer one. */
+  const { data } = await tbl(supabase, "org_activities").select("*")
+    .order("at", { ascending: false }).limit(LOG_CEILING);
+  return (data || []).filter((a: any) => a && a.kind !== "note").map(touchOut).reverse();
 }
 
 export async function saveTouch(t: any): Promise<string | null> {
