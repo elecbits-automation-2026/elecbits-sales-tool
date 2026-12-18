@@ -24,7 +24,7 @@ import {
 import { registerClient, registerDeal, registerPeek, registerStatus } from "./lib/register";
 import { belongsToDeal, soleDealId, matchDeal, dealContact, contactLine, nextStepState, dealSignal, onDeal, onDealAny, dealPeople, detachChildren } from "./lib/scope";
 import {
-  activityActuals, ageDays, ageing, attainment, conversionRate, day, expectedClosures,
+  activityActuals, addDays, ageDays, ageing, attainment, conversionRate, day, expectedClosures,
   funnel, growth, inRange, isOpen, isWon, leadAt, lostAt, lostDeals, perPerson, todayIST, undatedWins,
   periodOf, phaseOfDeal, pipelineValue, prevPeriod, stageConversion, targetFor,
   wonAt, wonValue,
@@ -198,12 +198,15 @@ const fallbackBrief = (t) => {
 };
 const cleanBrief = (b) => {
   const arr = (x, cap) => (Array.isArray(x) ? x : []).map((q) => String(q || "").trim()).filter(Boolean).slice(0, cap);
-  /* TWO CLOSE QUESTIONS, ENFORCED HERE and not merely asked for. A prompt
-     that says "exactly two" is obeyed most of the time, and the times it
-     is not are the times somebody closing six tasks gets eighteen boxes.
-     The cap is the guarantee; the prompt is what makes the surviving two
-     the right two rather than the first two of four. */
-  const prep = arr(b && b.prep, 4), close = arr(b && b.close, 2);
+  /* TWO CLOSE QUESTIONS, PLUS AT MOST ONE THE MODEL JUDGED WORTH ASKING.
+     The cap is enforced here and not merely asked for: a prompt that says
+     "two, or three when it earns its place" is obeyed most of the time, and
+     the times it is not are the times somebody closing six tasks gets
+     eighteen boxes. Three is the ceiling; the prompt is what makes the
+     third one earned rather than simply the third one generated.
+     The ORDER is load-bearing — close[1] is always "what is owed now", and
+     TaskCloseFlow builds the follow-up task out of that answer by index. */
+  const prep = arr(b && b.prep, 4), close = arr(b && b.close, 3);
   if (prep.length < 2 || close.length < 2) return null;
   const raw = (b && b.evidence && b.evidence.kind) || (b && b.artifact && b.artifact.required ? "file" : "none");
   const kind = ["file", "link", "none"].includes(raw) ? raw : "none";
@@ -231,19 +234,23 @@ const briefSystem = (t, comp, who) => [
   "JOB 2 — write the questions, about THIS task, in the salesperson's own language.",
   "prep: 2 to 4 questions asked BEFORE the work, that make them think about what they are walking into. Specific to this task and this company — never generic process questions.",
   "",
-  "close: EXACTLY TWO questions asked AFTER, and between them they must cover the whole task. Two, not three, not four — a person closing six tasks answers twelve questions, and the fourth one on each is always the one answered 'yes' without reading.",
-  "  Question 1 — WHAT HAPPENED. The substance: who was spoken to, what they said, what was agreed or refused, the number quoted, what was produced and what is in it. Fold the specifics into one question so nothing is lost by there being only two.",
+  "close: TWO questions always, and a THIRD only when it earns its place. The order is fixed — question 1 is always WHAT HAPPENED and question 2 is always WHAT IS OWED NOW — because the form builds the next task out of answer 2.",
+  "  Question 1 — WHAT HAPPENED. The substance: who was spoken to, what they said, what was agreed or refused, the number quoted, what was produced and what is in it. Fold the specifics into one question so nothing is lost.",
   "  Question 2 — WHAT IS OWED NOW. The next step and its date, or what is being waited on and from whom. If this task moved nothing, that is the answer and it should be sayable.",
+  "  Question 3 — OPTIONAL, AND YOURS TO JUDGE. Add one only if there is something about THIS task that the first two genuinely do not reach, and that the business would regret not knowing. Good third questions are specific and uncomfortable: the price or margin actually discussed, the competitor named in the room, the objection nobody answered, the technical risk that could sink the build, the decision-maker who was absent, the commitment made that the team has not budgeted for, the reason a date slipped.",
+  "  The test for question 3 is brutal: if a competent colleague reading answers 1 and 2 would already know it, DO NOT ASK IT. If it could be asked of any task of this type, DO NOT ASK IT — that is a process question, not an intelligent one. Most tasks get two questions. A routine chase, a scheduling call, a quick confirmation: two. A pricing conversation, a technical review, a negotiation, a first meeting with a new client, a slipped deadline, a lost deal: a third is usually worth it.",
+  "  Never make question 3 a catch-all: 'anything else?', 'any other notes?', 'any blockers?' are all forbidden — they are the questions people answer 'no' to without reading.",
   "Each must be answerable in a sentence or two by the person who did the work, and unanswerable by someone who did not. That is the test of relevance: if it could be answered without having done the task, it is the wrong question.",
   "Name the client, the person or the document in the wording where you can — 'What did Shiv say about the LLD timeline?' beats 'What was the outcome?'.",
   "",
   "Worked example. Task: 'Ask the account owner for a meeting to discuss price.'",
   "  good prep: What is this meeting actually about? · What agenda will you take in? · What will you show or present? · What outcome do you want to walk out with?",
   "  good close (exactly two): Did they agree to meet, on what date, and what did you tell them it is about? · What did you commit to send before it, and by when?",
-  "  bad close: What file did you produce? · Where is it stored? · Anything else? — the first two are collected by the form, the third is noise.",
-  "Rules: one sentence each, plain English, no numbering, no jargon. A prep question stays under 14 words; a close question may run to 22, because two of them carry what four used to. Never ask for a file name or a Drive path — the form collects those itself.",
+  "  good third, on a different task — 'Negotiate the FMS-200 price with Shiv': What number did you actually land on, and what did you give away to get it?",
+  "  bad close: What file did you produce? · Where is it stored? · Anything else? — the first two are collected by the form, the third is the catch-all that is never read.",
+  "Rules: one sentence each, plain English, no numbering, no jargon. A prep question stays under 14 words; a close question may run to 22. Never ask for a file name or a Drive path — the form collects those itself, and attachments are optional.",
   "",
-  "Reply with ONLY this line and nothing else. \"close\" must hold exactly two strings:",
+  "Reply with ONLY this line and nothing else. \"close\" must hold TWO strings, or THREE when the third earns its place:",
   "BRIEF_JSON {\"kind\":\"two-word label, e.g. meeting request / quote / client meeting\",\"evidence\":{\"kind\":\"file|link|none\",\"what\":\"what to hand over, e.g. the MoM or a Fireflies transcript link\"},\"prep\":[\"...\"],\"close\":[\"...\",\"...\"],\"tip\":\"one blunt sentence of advice, or empty\"}",
 ].filter(Boolean).join("\n");
 
@@ -252,24 +259,23 @@ const verdictSystem = (t, comp, brief, qa, file, path, link, driveCheck) => [
   "",
   "TASK: " + t.title + (t.details ? " — " + t.details : ""),
   comp ? "COMPANY: " + comp.name : "COMPANY: (not linked)",
-  "EVIDENCE THIS TASK SHOULD LEAVE: " + (brief.evidence.kind === "none" ? "none — it produces an outcome, not a document"
+  "SUPPORTING MATERIAL THIS TASK MIGHT LEAVE (always OPTIONAL): " + (brief.evidence.kind === "none" ? "none — it produces an outcome, not a document"
     : brief.evidence.kind === "file" ? "a document — " + (brief.evidence.what || "the file produced")
     : "the minutes or a recording — " + (brief.evidence.what || "MoM in the folder, or a transcript link")),
   "",
   "THEIR ANSWERS",
   qa.map((x, i) => "Q" + (i + 1) + ": " + x.q + "\nA" + (i + 1) + ": " + (String(x.a || "").trim() || "(blank)")).join("\n"),
   brief.evidence.kind !== "none"
-    ? "WHAT THEY HANDED OVER\nFile: " + (file.trim() || "(none)") + "\nStored at: " + (path.trim() || "(none)") + "\nLink: " + (link.trim() || "(none)")
+    ? "OPTIONAL MATERIAL THEY ATTACHED — none of it is required, and \"(none)\" is a perfectly good answer\nFile: " + (file.trim() || "(none)") + "\nStored at: " + (path.trim() || "(none)") + "\nLink: " + (link.trim() || "(none)")
       + (driveCheck ? "\nDRIVE CHECK: " + driveCheck : "")
     : "",
   "",
   "HOW TO JUDGE",
   "PASS when the answers name real things — a person, a date, a number, a decision, a next step. A single specific line is a pass; length is not the test.",
   "FAIL when answers are blank, evasive, or could have been written without doing the work: 'done', 'ok', 'hello', 'yes', 'spoke to them', 'as discussed'.",
-  "FAIL when the evidence is 'a document' and neither a file name nor a link was given.",
-  "FAIL when the evidence is minutes/recording and they gave neither a MoM in the folder nor any link — a meeting that left no trace did not happen as far as this tool is concerned.",
-  "When a DRIVE CHECK line says NOT FOUND, say so plainly and fail: the file they named is not in the folder they named. When it says FOUND, treat the artifact as real.",
-  "NEVER fail a task for a missing document when the evidence is 'none'. Never ask for paperwork the task never needed.",
+  "A THIRD QUESTION, WHERE ONE WAS ASKED, IS OPTIONAL. Only Q1 and Q2 are required. A blank or thin A3 is NEVER a reason to fail, never lowers the score, and must not be mentioned in your reasons. Read it when it is there, ignore it when it is not.",
+  "ATTACHMENTS ARE OPTIONAL, ALWAYS AND FOR EVERY KIND OF TASK. NEVER fail a task, and never lower its score, because no MoM, recording, transcript, file or Drive link was given. A written outcome that names real things IS the record. Do not ask for paperwork, do not suggest attaching anything, and do not mention a missing attachment in your reasons.",
+  "The ONE exception is a false claim: when a DRIVE CHECK line says NOT FOUND, the file they NAMED is not in the folder they named — say so plainly and fail. Naming a file that does not exist is different from attaching nothing. When it says FOUND, treat the artifact as real. When it says COULD NOT CHECK, the tool could not look — that is OUR failure, not theirs: ignore it completely and never mention it.",
   "Do not demand more rigour than the task deserves. A five-minute phone task closes on two short lines.",
   "reasons: at most two sentences, second person, blunt. If you fail it, name the ONE thing that would fix it.",
   "",
@@ -10792,6 +10798,49 @@ async function getBrief(t, comp, who) {
   } catch (e) { return fallbackBrief(t); }
 }
 
+/* The second close question is always "what is owed now", so its answer is
+   already a next action written in the salesperson's own words. This turns
+   that sentence into a serviceable task title — first sentence, leading
+   "we will / I need to" stripped, capped so the row stays readable. It is a
+   starting point, never the last word: the field it fills is editable. */
+function nextStepTitle(text) {
+  // Leading punctuation ("...awaiting their revert") must not swallow the
+  // whole answer: strip it before looking for the first sentence.
+  let s = String(text || "").trim().replace(/^[\s.!?,;:—-]+/, "");
+  // A sentence ends at . ! or ? followed by a space or the end of the text —
+  // NOT at the dot in "4.5L" or "acme.co.in" (no space after), and not after
+  // an abbreviation ("Mr. Shiv", "Approx. 2 weeks"), which does have one.
+  const ABBR = /(^|\s)(mr|mrs|ms|dr|prof|sr|jr|approx|appx|no|nos|vs|etc|inc|ltd|pvt|co|corp|dept|est|ref|fig|eg|ie|am|pm|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)$/i;
+  for (let from = 0; from < s.length; ) {
+    const i = s.slice(from).search(/[.!?](\s|$)/);
+    if (i < 0) break;
+    const at = from + i;
+    if (s[at] === "." && ABBR.test(s.slice(0, at))) { from = at + 1; continue; }
+    if (at > 0) s = s.slice(0, at);
+    break;
+  }
+  s = s.replace(/^(we|i|they)\s+(will|shall|are going to|am going to|need to|have to|must|should)\s+/i, "");
+  s = s.replace(/^(then|and|so|also|next)[\s,]+/i, "");
+  s = s.replace(/\s+/g, " ").trim().replace(/[.,;:]+$/, "");
+  if (s.length > 90) s = s.slice(0, 87).replace(/\s+\S*$/, "") + "…";
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : "";
+}
+
+/* Answers that mean "nothing is owed" — a close that should NOT mint a
+   follow-up. Matched on the whole answer, not a substring, so "No decision
+   yet, chase them Friday" is still treated as actionable. */
+const NO_NEXT_STEP = new RegExp(
+  "^(" +
+    "n\\/?a|nil|none|no|nope|nothing|done|closed|complete|completed|" +
+    "not applicable|no next step|no next steps|nothing to do|nothing left|" +
+    "nothing further|nothing pending|nothing outstanding|no action|" +
+    "no follow\\s?-?\\s?up|no further action" +
+  ")" +
+  // a trailing qualifier is still "nothing owed": "No follow-up needed",
+  // "Nothing further required.", "None, we are done."
+  "(\\s+(is|are|was|were|needed|required|necessary|owed|pending|expected|for now|from us|from them|at this stage|at this point|yet))*" +
+  "[\\s.,!;:—-]*$", "i");
+
 function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
   const { users, companies, tasks } = data;
   const W = t.work || {}, A = t.ai || {};
@@ -10820,6 +10869,11 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
   const [showEsc, setShowEsc] = useState(false);
   const [blocker, setBlocker] = useState("");
   const [subs, setSubs] = useState([]);
+  /* closeTask awaits for up to half a minute. Anything read after those
+     awaits must come from a ref, or it is a snapshot of a screen the user
+     has since changed. */
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
 
   // A task started before this flow existed has no brief — fetch on open.
   useEffect(() => {
@@ -10828,25 +10882,124 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
     return () => { alive = false; };
   }, []);
   useEffect(() => {
-    if (verdict && verdict.pass) { const h = setTimeout(onClose, 1500); return () => clearTimeout(h); }
+    if (verdict && verdict.pass) { const h = setTimeout(onClose, madeNext ? 3200 : 1500); return () => clearTimeout(h); }
   }, [verdict]);
 
-  const patch = (fields) => {
+  /* `extra` are brand-new tasks minted by this closure (today: the follow-up).
+     They ride in the SAME saveTasks call as the close, so a half-applied state
+     — task closed but its follow-up lost, or the reverse — cannot exist. The
+     id filter makes the write idempotent: a follow-up already in the list is
+     never added twice, however many times the button is pressed. */
+  const patch = (fields, extra) => {
+    const now = tasksRef.current || tasks;   // freshest list, not the captured one
     const next = { ...t, ...fields, escalated: escalate || fields.escalated || false };
-    saveTasks(tasks.map((x) => (x.id === t.id ? next : x)));
+    const add = (extra || []).filter((n) => n && n.id && !now.some((x) => x.id === n.id));
+    saveTasks([...add, ...now.map((x) => (x.id === t.id ? next : x))]);
   };
 
   const qList = brief ? brief.close : [];
   const qa = qList.map((q, i) => ({ q, a: answers[i] || "" }));
   const evKind = (brief && brief.evidence && brief.evidence.kind) || "none";
   const needsEvidence = evKind !== "none";
-  const allAnswered = qList.length > 0 && qList.every((_, i) => String(answers[i] || "").trim());
+  /* The first two questions are the task: what happened, and what is owed.
+     A third, when the model earned one, is a bonus — asked because it is
+     worth knowing, never a wall between a finished job and a closed task. */
+  const REQUIRED_Q = 2;
+  const allAnswered = qList.length > 0 &&
+    qList.every((_, i) => i >= REQUIRED_Q || String(answers[i] || "").trim());
+
+  /* ── THE NEXT ACTION ───────────────────────────────────────────────────
+     By the time anyone reaches the button the next action has already been
+     typed, so asking for it again on a separate screen is the duplicate data
+     entry this block exists to remove.
+     close[1] is "what is owed now" in every brief — the AI prompt fixes the
+     order and every QUESTION_BANK fallback follows it. Pinning the index
+     here, rather than taking the last question, is what lets an optional
+     third question exist without the follow-up being built from it. */
+  const nextIdx = Math.min(1, Math.max(0, qList.length - 1));
+  const nextAnswer = String(answers[nextIdx] || "").trim();
+  const actionable = nextAnswer.length >= 4 && !NO_NEXT_STEP.test(nextAnswer);
+  const [nextTouched, setNextTouched] = useState(false);
+  const [nextOn, setNextOn] = useState(false);
+  const [titleEdited, setTitleEdited] = useState(false);
+  const [detailsEdited, setDetailsEdited] = useState(false);
+  const [nextTitle, setNextTitle] = useState("");
+  const [nextDetails, setNextDetails] = useState("");
+  const [nextDue, setNextDue] = useState(() => addDays(todayStr(), 3));
+  const [nextOwner, setNextOwner] = useState(me.id || t.assignee || "");
+  const [madeNext, setMadeNext] = useState(null);
+  // Until the user touches the checkbox, the answer itself decides. "Nothing
+  // further" closes clean, with no task nobody asked for.
+  const wantNext = nextTouched ? nextOn : actionable;
+
+  // Prefill follows what they type, and stops per field the moment that field
+  // is edited by hand — touching the title must not freeze the details.
+  useEffect(() => {
+    if (!titleEdited) setNextTitle(nextStepTitle(nextAnswer));
+    if (!detailsEdited) setNextDetails(nextAnswer);
+  }, [nextAnswer, titleEdited, detailsEdited]);
+
+  /* closeTask awaits the Drive check and the gate — up to half a minute —
+     and the form stays live throughout. Reading the follow-up fields out of
+     the render closure would mint the values as they were at click time, so
+     an untick or a corrected date made during the wait would be ignored.
+     This ref is rewritten every render, so buildFollowUp always sees the
+     form as it stands when it actually runs. */
+  const liveRef = useRef(null);
+  liveRef.current = { wantNext, nextTitle, nextDetails, nextDue, nextOwner };
+
+  /* One id, minted once per open modal. Pressing the button twice, or
+     retrying after a failed save, reuses it — so the follow-up is created
+     exactly once no matter how the network behaves. */
+  const nextIdRef = useRef(null);
+  if (!nextIdRef.current) nextIdRef.current = uid();
+  const madeRef = useRef(false);
+
+  const buildFollowUp = () => {
+    const L = liveRef.current || {};
+    const title = String(L.nextTitle || "").trim();
+    if (!L.wantNext || !title) return [];
+    // madeRef and the id cover one modal. work.nextTaskId is what makes the
+    // guarantee survive the modal: reopen a closed task, close it again, and
+    // the follow-up it already minted is found and not minted twice. If that
+    // row was deleted in the meantime, a fresh one is allowed.
+    const now = tasksRef.current || tasks;
+    const prior = (t.work || {}).nextTaskId;
+    if (madeRef.current) return [];
+    if (now.some((x) => x.id === nextIdRef.current)) return [];
+    if (prior && now.some((x) => x.id === prior)) return [];
+    // The rest of the app refuses to mint an open task that duplicates one
+    // already on the same client and project; this path must not be the
+    // exception that quietly reintroduces them.
+    if (openTaskDupe(now, t.companyId || "", title, t.dealId || "")) return [];
+    madeRef.current = true;
+    const row = makeTask({
+      id: nextIdRef.current,
+      companyId: t.companyId || "",      // company and project carry over
+      dealId: t.dealId || "",            // untouched, so it lands on the same board
+      assignee: L.nextOwner || t.assignee || me.id,
+      author: me.id,
+      title,
+      details: String(L.nextDetails || "").trim() || title,
+      due: L.nextDue || todayStr(),
+      // "manual", not "system": a person read this, edited it and confirmed
+      // it. The deal-room realigner is allowed to drop system-suggested rows.
+      source: "manual",
+      branchedFrom: t.id,
+    });
+    setMadeNext(row);
+    return [row];
+  };
 
   const closeTask = async () => {
     if (!brief) return;
     setBusy(true);
-    const workOut = { ...W, prepAnswers: W.prepAnswers || {}, file: needsEvidence ? file : "", path: needsEvidence ? path : "",
-      link: needsEvidence ? link : "", what: qa.map((x) => x.q + " — " + x.a).join(" · ") };
+    // The path box is seeded with the company folder, so storing it when no
+    // file was named would record an attachment that does not exist.
+    const keptFile = needsEvidence ? file.trim() : "";
+    const workOut = { ...W, prepAnswers: W.prepAnswers || {},
+      file: keptFile, path: keptFile ? path : "", link: needsEvidence ? link.trim() : "",
+      what: qa.map((x) => x.q + " — " + x.a).join(" · ") };
     // Claiming a file is not the same as saving one — look in the folder.
     let driveCheck = "";
     if (needsEvidence && file.trim() && comp) {
@@ -10855,7 +11008,12 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
         const r = await withTimeout(drive.verify(driveFolderName(comp), file.trim()), 12000);
         driveCheck = r && r.found
           ? "FOUND — " + r.matches.map((m) => m.name + " (in " + m.where + ")").join("; ")
-          : "NOT FOUND — nothing matching that name in " + (r && r.folderFound ? "the company folder or its sub-folders" : "Drive (the folder itself is not shared with this tool)");
+          // An error means the tool could not look, which is nothing to do
+          // with the user. Saying NOT FOUND there would turn an optional
+          // attachment back into a reason to reject the close.
+          : (!r || r.error)
+            ? "COULD NOT CHECK — Drive is unreachable or not configured for this workspace."
+            : "NOT FOUND — nothing matching that name in " + (r.folderFound ? "the company folder or its sub-folders" : "Drive (the folder itself is not shared with this tool)");
         workOut.driveCheck = driveCheck;
       } catch (e) { driveCheck = ""; }
       setChecking("");
@@ -10867,20 +11025,27 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
       if (!v || typeof v.pass !== "boolean") throw new Error("unparseable");
       const out = { pass: !!v.pass, score: Number(v.score) || (v.pass ? 7 : 3), reasons: String(v.reasons || ""), offline: false };
       setVerdict(out);
+      // The follow-up is minted only on a real close: a failed gate leaves
+      // nothing behind, and the retry mints it then.
+      const follow = out.pass ? buildFollowUp() : [];
       patch({ status: out.pass ? "done" : t.status, doneAt: out.pass ? nowTS() : null,
-        work: workOut, ai: { ...A, brief, qa, ...out } });
+        work: follow.length ? { ...workOut, nextTaskId: follow[0].id } : workOut,
+        ai: { ...A, brief, qa, ...out } }, follow);
     } catch (e) {
       // AI unreachable: judge locally so nobody is trapped with finished work.
-      const artOk = !needsEvidence || (file.trim() && path.trim()) || link.trim();
-      const solid = qa.every((x) => x.a.trim().length >= 12) && artOk;
+      // Attachments are optional, so the offline judge reads the answers only.
+      // Q1 carries the substance and needs a real sentence; Q2 may legitimately
+      // be "nothing further", so it is held to a much lower bar.
+      const solid = qa.every((x, i) => i >= REQUIRED_Q || x.a.trim().length >= (i === 0 ? 12 : 4));
       const out = { pass: solid, score: solid ? 6 : 3, offline: true,
         reasons: solid
           ? "Checked offline — the AI was unreachable, so this closed on your answers alone. Substance not verified."
-          : (artOk ? "Checked offline — your answers are too thin to stand on their own. Add the who, the when, and the number."
-                   : "Checked offline — this task produces a document, so it needs the file name and where you saved it.") };
+          : "Checked offline — your answers are too thin to stand on their own. Add the who, the when, and the number." };
       setVerdict(out);
+      const follow = out.pass ? buildFollowUp() : [];
       patch({ status: out.pass ? "done" : t.status, doneAt: out.pass ? nowTS() : null,
-        work: workOut, ai: { ...A, brief, qa, ...out } });
+        work: follow.length ? { ...workOut, nextTaskId: follow[0].id } : workOut,
+        ai: { ...A, brief, qa, ...out } }, follow);
     }
     setBusy(false);
     setStep("verdict");
@@ -10923,7 +11088,7 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
   ) : null;
 
   return (
-    <Modal title={"Close: " + t.title} onClose={onClose} wide
+    <Modal title={"Close: " + t.title} onClose={busy ? () => {} : onClose} wide
       footer={step === "close" ? <>
         <button onClick={() => { setSubs([{ title: "", mins: 30, assignee: t.assignee }]); setStep("branch"); suggestSubs(); }}
           className="text-xs text-slate-500 hover:text-slate-800">Not finished? Split what's left →</button>
@@ -10931,8 +11096,9 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
           Escalate to {deptHead ? deptHead.name : "dept head"}
         </button>
         {checking && <span className="text-[11px] text-slate-400 mr-2 self-center">{checking}</span>}
-        <Btn kind="primary" disabled={busy || !brief || !allAnswered} onClick={closeTask}>
-          {busy ? <><Loader2 size={14} className="animate-spin" /> Checking…</> : <><CheckCircle2 size={14} /> Close task</>}
+        <Btn kind="primary" disabled={busy || !brief || !allAnswered || (wantNext && !nextTitle.trim())} onClick={closeTask}>
+          {busy ? <><Loader2 size={14} className="animate-spin" /> Checking…</>
+                : <><CheckCircle2 size={14} /> {wantNext ? "Close & create next task" : "Close task"}</>}
         </Btn>
       </> : null}>
 
@@ -10953,17 +11119,81 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
             </div>
             {qList.map((q, i) => (
               <div key={i}>
-                <p className="text-[12.5px] text-slate-700 mb-1.5">{q}</p>
+                <p className="text-[12.5px] text-slate-700 mb-1.5">
+                  {q}
+                  {/* Only this task got asked this. Saying so is what stops it
+                      reading as one more box on a longer form. */}
+                  {i === 2 && (
+                    <span className="ml-1.5 align-middle text-[9.5px] font-bold uppercase tracking-[0.06em] text-blue-500">
+                      asked for this task · optional
+                    </span>
+                  )}
+                </p>
                 <TA className="min-h-14" value={answers[i] || ""} onChange={(e) => setAnswers({ ...answers, [i]: e.target.value })} />
               </div>
             ))}
+            {(nextAnswer.length >= 3 || wantNext) && (
+              <div className="border-t border-slate-200 pt-3 space-y-3">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <Lbl className="">Next action</Lbl>
+                    <p className="text-[11px] text-slate-400 mt-1">
+                      {wantNext
+                        ? "Created the moment this task closes, on the same client and project. Waiting on the customer? Set the date and it becomes your reminder."
+                        : "Nothing owed — this task will simply close, with no follow-up task."}
+                    </p>
+                  </div>
+                  <label className="flex items-center gap-1.5 text-[12px] text-slate-600 cursor-pointer flex-none pt-0.5">
+                    <input type="checkbox" checked={wantNext}
+                      onChange={(e) => { setNextTouched(true); setNextOn(e.target.checked); }} />
+                    Follow-up task
+                  </label>
+                </div>
+                {wantNext && (<>
+                  <div>
+                    <p className="text-[12.5px] text-slate-700 mb-1.5">Task</p>
+                    <Input value={nextTitle} placeholder="e.g. Chase Sunanda for the materials"
+                      onChange={(e) => { setTitleEdited(true); setNextTitle(e.target.value); }} />
+                  </div>
+                  <div>
+                    <p className="text-[12.5px] text-slate-700 mb-1.5">Details</p>
+                    <TA className="min-h-12" value={nextDetails}
+                      onChange={(e) => { setDetailsEdited(true); setNextDetails(e.target.value); }} />
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <div className="flex-1 min-w-36">
+                      <p className="text-[12.5px] text-slate-700 mb-1.5">Due</p>
+                      <Input type="date" value={nextDue} onChange={(e) => setNextDue(e.target.value)} />
+                    </div>
+                    <div className="flex-1 min-w-36">
+                      <p className="text-[12.5px] text-slate-700 mb-1.5">Owner</p>
+                      <Sel value={nextOwner} onChange={(e) => setNextOwner(e.target.value)}>
+                        {users.filter((u) => u.active !== false).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                      </Sel>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[{ lbl: "Tomorrow", n: 1 }, { lbl: "In 3 days", n: 3 }, { lbl: "Next week", n: 7 }].map(({ lbl, n }) => (
+                      <button key={lbl} onClick={() => setNextDue(addDays(todayStr(), n))}
+                        className={cls("text-[11px] px-2 py-0.5 rounded border transition-colors",
+                          nextDue === addDays(todayStr(), n)
+                            ? "border-blue-400 text-blue-700 bg-blue-50"
+                            : "border-slate-200 text-slate-500 hover:border-slate-300")}>{lbl}</button>
+                    ))}
+                    <span className="text-[11px] text-slate-400 ml-1">
+                      {comp ? comp.name : "no client linked"}{t.dealId ? " · same project" : ""} — carried over for you
+                    </span>
+                  </div>
+                </>)}
+              </div>
+            )}
             {needsEvidence && (
               <div className="border-t border-slate-200 pt-3 space-y-3">
-                <Lbl>{evKind === "link" ? "Minutes or recording" : "The document"}</Lbl>
+                <Lbl>{evKind === "link" ? "Minutes or recording — optional" : "The document — optional"}</Lbl>
                 <p className="text-[11px] text-slate-400 -mt-1.5">
                   {evKind === "link"
-                    ? "Save the MoM in the company's Drive folder and name it below, or paste a link — Fireflies transcript, Meet recording, or the doc itself."
-                    : "Name the file and where you saved it. The gate looks for it in the Drive folder."}
+                    ? "Only if you have one. Save the MoM in the company's Drive folder and name it below, or paste a link — Fireflies transcript, Meet recording, or the doc itself. Leaving this empty will not block the close."
+                    : "Only if you have one. Name the file and where you saved it, and the gate will check the folder. Leaving this empty will not block the close."}
                 </p>
                 <div>
                   <p className="text-[12.5px] text-slate-700 mb-1.5">{evKind === "link" ? "MoM / file name in Drive" : "File produced (name)"}</p>
@@ -10984,7 +11214,7 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
                 </div>
                 <p className="text-[11px] text-slate-400 flex items-start gap-1.5">
                   <Search size={12} className="mt-0.5 flex-none" />
-                  Name a file and the gate will go into the Drive folder and check it is really there.
+                  Nothing here is required. If you do name a file, the gate goes into the Drive folder and checks it is really there.
                 </p>
               </div>
             )}
@@ -11002,6 +11232,18 @@ function TaskCloseFlow({ me, data, task: t, onClose, saveTasks }) {
             </p>
             <p className="text-sm text-slate-700 mt-1">{verdict.reasons}</p>
           </div>
+          {verdict.pass && madeNext && (
+            <div className="rounded-xl border border-blue-200 bg-blue-50 p-3">
+              <p className="text-[12.5px] text-blue-900 flex items-start gap-2">
+                <ArrowRight size={14} className="mt-0.5 flex-none" />
+                <span>Next task created: <span className="font-semibold">{madeNext.title}</span>
+                  <span className="block text-[11px] text-blue-700/80 mt-0.5">
+                    {(users.find((u) => u.id === madeNext.assignee) || {}).name || "unassigned"} · due {madeNext.due}
+                    {comp ? " · " + comp.name : ""} — it is on My Tasks now.
+                  </span></span>
+              </p>
+            </div>
+          )}
           {verdict.pass
             ? <div className="flex justify-end"><Btn kind="primary" onClick={onClose}><Check size={14} /> Done</Btn></div>
             : <div className="flex gap-2">
@@ -11097,8 +11339,8 @@ function TaskScopeCard({ task: t, comp, brief, companies, onLink }) {
           <span className="font-semibold text-slate-700">Task quality bar:</span>{" "}
           {(() => {
             const k = (brief && brief.evidence && brief.evidence.kind) || "none";
-            if (k === "file") return <>this one produces {(brief.evidence.what) || "a document"} — name the file and where you saved it, and the gate will check the folder. A task without its artifact is not a finished task.</>;
-            if (k === "link") return <>this one leaves minutes. Save the MoM in the company folder, or paste a Fireflies / Meet link. A meeting with no record did not happen.</>;
+            if (k === "file") return <>this one usually produces {(brief.evidence.what) || "a document"}. Naming the file and where you saved it helps the next person — but it is optional, and a clear written outcome closes the task on its own.</>;
+            if (k === "link") return <>this one is a conversation. Say what was agreed and what is owed next; a MoM or a Fireflies / Meet link is welcome but never required.</>;
             return <>this one produces an outcome, not a document. Name the person, the date and what was agreed — that is the artifact.</>;
           })()}
         </p>
