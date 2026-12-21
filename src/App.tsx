@@ -10776,6 +10776,69 @@ const overdueSecs = (t) => {
 };
 const fmtDur = (s) => { const p = (n) => String(n).padStart(2, "0"); return p(Math.floor(s / 3600)) + ":" + p(Math.floor((s % 3600) / 60)) + ":" + p(s % 60); };
 
+/* ─── TASK CATEGORIES, ON THREE SEPARATE AXES ────────────────────────────
+   The admin overview has to answer "how much is overdue" and "how much is
+   in progress" at the same time, and those are not the same kind of
+   question. Status is what the person did; a due date is what the calendar
+   says; an owner is whether anyone is on the hook at all. Each axis
+   partitions the set on its own, and the three are never added together —
+   which is the whole defence against eight tiles reading as eight disjoint
+   piles that sum to more than the total.
+
+   Every due-date test carries `status !== "done"`. That single rule is what
+   stops a task finished three days late being counted once as Completed and
+   again as Overdue, and it matches the red "Overdue" heading in the list
+   below verbatim, so the tile and the heading can never disagree.
+
+   `buckets` further down is NOT reusable here: it is a four-way render
+   grouping whose Today has no status clause, whose Tomorrow is tomorrow
+   only, and which merges undated with later. It groups rows; this
+   classifies them. ctx = { today, activeIds }. */
+const CAT_DEFS = [
+  { key: "open",     label: "Pending (open)", axis: "status", test: (t) => t.status === "open" },
+  { key: "doing",    label: "In progress",    axis: "status", test: (t) => t.status === "doing" },
+  { key: "done",     label: "Completed",      axis: "status", test: (t) => t.status === "done" },
+  { key: "overdue",  label: "Overdue",   axis: "due", test: (t, c) => t.status !== "done" && !!t.due && t.due < c.today },
+  { key: "today",    label: "Due today", axis: "due", test: (t, c) => t.status !== "done" && t.due === c.today },
+  { key: "upcoming", label: "Upcoming",  axis: "due", test: (t, c) => t.status !== "done" && !!t.due && t.due > c.today },
+  { key: "nodate",   label: "No deadline", axis: "due", test: (t) => t.status !== "done" && !t.due },
+  { key: "unassigned", label: "Unassigned", axis: "own", test: (t) => !t.assignee },
+  /* Counts a task whose owner has left or was never on the roster. The
+     matrix still gives a named ex-employee their own row — this is the
+     category, that is the owner. */
+  { key: "offroster",  label: "Owner inactive or off the roster", axis: "own",
+    test: (t, c) => !!t.assignee && !c.activeIds.has(t.assignee) },
+];
+const CAT_BY_KEY = Object.fromEntries(CAT_DEFS.map((c) => [c.key, c]));
+
+/* The newest dated thing that happened to a task. Nothing in the schema
+   stores a progress update, so this is derived and labelled as derived —
+   an absence reads "no update logged", never as "no progress".
+
+   Keyed on doneAt rather than ai.closedAt on purpose: closedAt is written
+   in exactly one place, the admin's one-click close, so keying the close
+   answers on it would drop the richest signal the product has on every
+   task that actually went through the gate. */
+const lastUpdate = (t) => {
+  const W = t.work || {}, A = t.ai || {};
+  const E = Array.isArray(t.edits) ? t.edits : [];
+  const e = E.length ? E[E.length - 1] : null;      // appended in order, so last is newest
+  const qa = Array.isArray(A.qa) && A.qa.length ? A.qa[A.qa.length - 1] : null;
+  /* Order matters: the sort is stable, so on an equal timestamp the earlier
+     entry wins. work.blocker has no timestamp of its own — it is only ever
+     written alongside a close — so it is dated by startedAt and placed
+     AFTER the close entries. Dating it by doneAt and letting it win the tie
+     would show a months-old blocker as today's update and bury the one
+     disclosure that matters, that an admin closed the task unchecked. */
+  return [
+    e && e.at && { at: e.at, text: "changed the " + e.field + (e.to ? " to " + e.to : ""), by: e.by },
+    t.doneAt && qa && { at: t.doneAt, text: String(qa.a || "").slice(0, 200) },
+    t.doneAt && { at: t.doneAt, text: A.verdict === "admin" ? "closed by an admin without the checks" : "completed" },
+    W.blocker && W.startedAt && { at: W.startedAt, text: "blocker when work started: " + W.blocker },
+    W.startedAt && { at: W.startedAt, text: "started work" },
+  ].filter((x) => x && x.at).sort((a, b) => String(b.at).localeCompare(String(a.at)))[0] || null;
+};
+
 /* ============================================================
    TASK CLOSE FLOW — work window → honesty gate → AI verdict /
    branch sub-tasks. The PMS closure pattern, on sales tasks.
@@ -11761,7 +11824,6 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
   // without it every task written here was company-wide, which on a client
   // with several live projects means it reaches none of their deal rooms.
   const { users, companies, tasks, deals } = data;
-  const [scope, setScope] = useState("mine");
   const [showDone, setShowDone] = useState(false);
   const [adding, setAdding] = useState(false);
   const [f, setF] = useState({ title: "", companyId: "", dealId: "", due: localISO(new Date(Date.now() + 86400000)), assignee: me.id });
@@ -11769,6 +11831,9 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
   const tomorrow = localISO(new Date(Date.now() + 86400000));
 
   const canTeam = me.role !== "agent";
+  /* Company-wide numbers are admin-only, and deliberately stricter than
+     canTeam: a dept_head keeps Mine/Team and does not get the overview. */
+  const canAllTasks = me.role === "admin";
 
   /* What this screen looked like when it was last left. Read once, as a
      plain value rather than state: it seeds the initialisers below and is
@@ -11778,9 +11843,30 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
     catch (e) { return {}; }
   }, []);
 
+  /* scope was being written to the saved blob but never read back, so a
+     round trip through the Deal Room always landed on Mine. Restored here,
+     re-checked against the role: a demoted ex-admin must not be parked on
+     the overview by a stale localStorage entry. */
+  const [scope, setScope] = useState(
+    saved.scope === "overview" ? (canAllTasks ? "overview" : "mine")
+    : saved.scope === "team" ? (canTeam ? "team" : "mine")
+    : "mine");
   const [group, setGroup] = useState(
     ["due", "company", "project", "person"].includes(saved.group) ? saved.group : "due");
-  const [personF, setPersonF] = useState(canTeam && saved.personF ? saved.personF : "all");
+  /* "all" | a person id | "__none__" (unassigned) | "__off__" (owner off the
+     roster). The two sentinels are admin-only, so a stale one is dropped for
+     anyone else rather than silently filtering their list to nothing. */
+  const [personF, setPersonF] = useState(() => {
+    const v = canTeam && saved.personF ? saved.personF : "all";
+    return (!canAllTasks && String(v).startsWith("__")) ? "all" : v;
+  });
+  /* The overview's own filters. All three are inert outside the overview —
+     every clause that reads them is gated — so a value left over from an
+     earlier session can never filter the ordinary Mine or Team list. */
+  const [cat, setCat] = useState(canAllTasks && CAT_BY_KEY[saved.cat] ? saved.cat : "all");
+  const [statusF, setStatusF] = useState(["open", "doing", "done"].includes(saved.statusF) ? saved.statusF : "all");
+  const [dueWin, setDueWin] = useState(
+    ["overdue", "today", "7", "30", "none", "custom"].includes(saved.dueWin) ? saved.dueWin : "all");
   // A project the task-to-deal link points at — never a name match.
   const [projectF, setProjectF] = useState(saved.projectF || "all");
   const [q, setQ] = useState("");
@@ -11790,6 +11876,11 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
      to that client every time this screen re-rendered, so the person could
      never widen it again without leaving and coming back. */
   const [companyF, setCompanyF] = useState(focusCompanyId || saved.companyF || "all");
+  const [dueFrom, setDueFrom] = useState(saved.dueFrom || today);
+  const [dueTo, setDueTo] = useState(saved.dueTo || addDays(today, 30));
+  /* True once a number has been clicked. Not persisted: coming back from the
+     Deal Room restores the filters, and those are what put the list back. */
+  const [pinned, setPinned] = useState(false);
 
   /* ── THE TASK → PROJECT LINK ───────────────────────────────────────────
      Resolved through task.dealId and nothing else. A task whose dealId is
@@ -11797,8 +11888,17 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
      project by matching its company or reading its title, because a client
      with three live projects would get the wrong one and nobody would be
      able to tell. */
+  /* Declared up here, not beside the filter chain: projectOpts' memo reads
+     it during the same render, which is before a later const is assigned. */
+  const ov = scope === "overview" && canAllTasks;
   const dealById = useMemo(() => new Map<string, any>((deals || []).map((d) => [d.id, d])), [deals]);
   const dealOf = (t) => (t.dealId ? dealById.get(t.dealId) || null : null);
+  const companyById = useMemo(() => new Map<string, any>((companies || []).map((c) => [c.id, c])), [companies]);
+  const userById = useMemo(() => new Map<string, any>((users || []).map((u) => [u.id, u])), [users]);
+  /* data.users keeps inactive people rather than filtering them out, which
+     is what makes "owner off the roster" a coherent category at all. */
+  const activeIds = useMemo(() => new Set((users || []).filter((u) => u.active !== false).map((u) => u.id)), [users]);
+  const ctx = { today, activeIds };
 
   /* Who may follow a project link. The same rule the pipeline board uses to
      decide what a person can see, so a task can never become a side door
@@ -11820,11 +11920,15 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
       if (!t.dealId) continue;
       if (scope === "mine" && t.assignee !== me.id) continue;
       if (companyF !== "all" && t.companyId !== companyF) continue;
+      // Narrows to the chosen employee, but only under the overview: on
+      // Mine and Team the person filter is an existing control and this
+      // would drop a project the user had already selected.
+      if (ov && personF !== "all" && !String(personF).startsWith("__") && t.assignee !== personF) continue;
       live.add(t.dealId);
     }
     return [...live].map((id) => dealById.get(id)).filter(Boolean)
       .sort((a, b) => String(a.product || "").localeCompare(String(b.product || "")));
-  }, [tasks, dealById, companyF, scope, me.id]);
+  }, [tasks, dealById, companyF, scope, ov, personF, me.id]);
 
   /* Sorting a filter result in place is safe; sorting `mine` or `tasks` is not. */
   const byDue = (list) => [...list].sort((a, b) => ((a.due || "9999") < (b.due || "9999") ? -1 : 1));
@@ -11856,31 +11960,81 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
   const needle = q.trim().toLowerCase();
   const hits = (t) => {
     if (!needle) return true;
-    const d = dealOf(t), c = companies.find((x) => x.id === t.companyId);
+    const d = dealOf(t), c = companyById.get(t.companyId);
     return [t.title, t.details, c && c.name, d && d.product, d && d.did]
       .filter(Boolean).join(" ").toLowerCase().includes(needle);
   };
 
+  /* ── THE OVERVIEW'S FILTERS ────────────────────────────────────────────
+     `ov` gates every clause below that the overview adds. Under Mine and
+     Team the predicate is what it has always been, which is what keeps the
+     regression surface to this one function. */
+  /* One predicate for a person selection, shared by the list, the matrix
+     rows and the By-person grouping — so the table, the group heading and
+     the rows underneath cannot disagree about who owns what. */
+  const rowTest = (key) => (t) =>
+    key === "all" ? true
+      : key === "__none__" ? !t.assignee
+      : key === "__off__" ? (!!t.assignee && !userById.has(t.assignee))
+      : t.assignee === key;
+  const inDueWin = (t) =>
+    dueWin === "all" ? true
+      : dueWin === "overdue" ? (t.status !== "done" && !!t.due && t.due < today)
+      : dueWin === "today" ? (t.status !== "done" && t.due === today)
+      : dueWin === "7" ? (t.status !== "done" && !!t.due && t.due >= today && t.due <= addDays(today, 7))
+      : dueWin === "30" ? (t.status !== "done" && !!t.due && t.due >= today && t.due <= addDays(today, 30))
+      : dueWin === "none" ? (t.status !== "done" && !t.due)
+      : (!!t.due && (!dueFrom || t.due >= dueFrom) && (!dueTo || t.due <= dueTo));
+  /* Clicking a Completed count has to show completed work. Without this the
+     list's last clause drops every done task and the drill opens empty,
+     which reads as data loss rather than as a hidden filter. */
+  const effShowDone = showDone || (ov && (cat === "done" || statusF === "done"
+    || (CAT_BY_KEY[cat] && CAT_BY_KEY[cat].axis === "own")));
+
   const mine = tasks.filter((t) =>
     (scope === "mine" ? t.assignee === me.id : true) &&
-    (personF === "all" || t.assignee === personF) &&
+    rowTest(personF)(t) &&
     (companyF === "all" || t.companyId === companyF) &&
     (projectF === "all" || (projectF === "none" ? !t.dealId : t.dealId === projectF)) &&
     hits(t) &&
-    (showDone ? true : t.status !== "done"));
+    (!ov || cat === "all" || CAT_BY_KEY[cat].test(t, ctx)) &&
+    (!ov || statusF === "all" || t.status === statusF) &&
+    (!ov || inDueWin(t)) &&
+    (effShowDone ? true : t.status !== "done"));
+  /* How many rows these filters would return if completed work were not
+     being hidden. Lets the empty state tell the truth about WHY it is
+     empty, rather than guessing from which filter happens to be set. */
+  const mineIgnoringDone = tasks.filter((t) =>
+    (scope === "mine" ? t.assignee === me.id : true) &&
+    rowTest(personF)(t) &&
+    (companyF === "all" || t.companyId === companyF) &&
+    (projectF === "all" || (projectF === "none" ? !t.dealId : t.dealId === projectF)) &&
+    hits(t) &&
+    (!ov || cat === "all" || CAT_BY_KEY[cat].test(t, ctx)) &&
+    (!ov || statusF === "all" || t.status === statusF) &&
+    (!ov || inDueWin(t))).length;
   const projectGroups = groupByDeal(mine);
   const buckets = [
     ["Overdue", mine.filter((t) => t.status !== "done" && t.due && t.due < today)],
     ["Today", mine.filter((t) => t.due === today)],
     ["Tomorrow", mine.filter((t) => t.due === tomorrow)],
     ["Later / no date", mine.filter((t) => (!t.due || t.due > tomorrow) && !(t.status !== "done" && t.due && t.due < today))],
+    /* A task finished after its due date matches none of the four buckets
+       above — Overdue excludes done, Today and Tomorrow need an exact date,
+       Later needs a future date — so it is counted in the total and rendered
+       in no bucket. That hole predates this change and is left alone
+       everywhere except the overview, where a management screen that drops
+       rows would be worse than a new heading. No existing row moves. */
+    ...(ov ? [["Completed, past its due date", mine.filter((t) => t.status === "done" && t.due && t.due < today)]] : []),
   ];
 
   /* Remember the view, and put it back. The ref mirrors current state so
      the unmount write (the one that matters when a project link takes the
      user to the Deal Room) does not read a stale closure. */
   const viewRef = useRef(null);
-  viewRef.current = { group, personF, companyF, projectF, showDone, scope: canTeam ? scope : undefined };
+  viewRef.current = { group, personF, companyF, projectF, showDone,
+    scope: canTeam ? scope : undefined,
+    cat: canAllTasks ? cat : undefined, statusF, dueWin, dueFrom, dueTo };
   const scrollY = useRef(0);
   const persist = (y = null) => {
     try {
@@ -11888,7 +12042,7 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
         JSON.stringify({ ...viewRef.current, y: y == null ? scrollY.current : y }));
     } catch (e) { /* a full or blocked store is not worth breaking the page for */ }
   };
-  useEffect(() => { persist(); }, [group, personF, companyF, projectF, showDone, scope]);
+  useEffect(() => { persist(); }, [group, personF, companyF, projectF, showDone, scope, cat, statusF, dueWin, dueFrom, dueTo]);
   useEffect(() => {
     const onScroll = () => { scrollY.current = window.scrollY; };
     window.addEventListener("scroll", onScroll, { passive: true });
@@ -11967,10 +12121,10 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
   };
 
   const TaskRow = ({ t }) => {
-    const comp = companies.find((c) => c.id === t.companyId);
+    const comp = companyById.get(t.companyId);
     const deal = dealOf(t);
     const canOpen = mayOpen(deal);
-    const who = users.find((u) => u.id === t.assignee);
+    const who = userById.get(t.assignee);
     const secs = overdueSecs(t);
     const W = t.work || {}, A = t.ai || {};
     const mayAct = canAct(t);
@@ -12015,7 +12169,9 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
               {deal && <Chip color={phaseChip(phaseOfDeal(deal))} className="!py-0 !px-1.5 !text-[10px]">{phaseLabel(phaseOfDeal(deal))}</Chip>}
             </p>
             <p className="text-xs text-slate-400 flex items-center gap-1.5 flex-wrap">
-              {who && scope === "team" && <span>{who.name}</span>}
+              {who && scope !== "mine" && <span>{who.name}{ov && who.active === false ? " (inactive)" : ""}</span>}
+              {ov && !t.assignee && <span className="text-amber-700 font-medium">unassigned</span>}
+              {ov && !!t.assignee && !who && <span className="text-amber-700 font-medium">owner not on the roster</span>}
               {(t.windowStart || t.windowEnd) && <span className="font-mono">{t.windowStart || "…"}–{t.windowEnd || "…"}</span>}
               {t.due && <span>due {fmtDate(t.due)}</span>}
               {secs > 0 && <span className="text-red-600 font-mono font-semibold flex items-center gap-0.5"><Clock size={10} /> OVERDUE {fmtDur(secs)}</span>}
@@ -12028,11 +12184,37 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
                   closed task is never read as evidence that it was done. */}
               {t.status === "done" && A.verdict === "admin" && (
                 <span className="text-slate-500" title={"Closed without the completion checks by "
-                  + ((users.find((u) => u.id === A.closedBy) || {}).name || "an admin")}>
-                  closed by admin{A.closedBy && A.closedBy !== t.assignee ? " (" + ((users.find((u) => u.id === A.closedBy) || {}).name || "?").split(" ")[0] + ")" : ""}
+                  + ((userById.get(A.closedBy) || {}).name || "an admin")}>
+                  closed by admin{A.closedBy && A.closedBy !== t.assignee ? " (" + ((userById.get(A.closedBy) || {}).name || "?").split(" ")[0] + ")" : ""}
                 </span>
               )}
             </p>
+            {/* Management columns. Only under the overview, so an ordinary
+                task list keeps the two tight lines it has today. */}
+            {ov && (() => {
+              const u = lastUpdate(t);
+              /* There is no assigned-date column. The one real assignment
+                 date in the system is a reassignment logged in edits; for
+                 anything else the honest answer is when the row was
+                 written, said in those words. */
+              const re = (Array.isArray(t.edits) ? t.edits : []).filter((e) => e && e.field === "assignee").slice(-1)[0];
+              return (
+                <p className="text-xs flex items-center gap-1.5 flex-wrap mt-0.5">
+                  <Chip color={t.status === "done" ? "green" : t.status === "doing" ? "blue" : "slate"} className="!py-0 !px-1.5 !text-[10px]">
+                    {t.status === "done" ? "completed" : t.status === "doing" ? "in progress" : "pending"}
+                  </Chip>
+                  {re && re.at
+                    ? <span className="text-slate-400" title={"Reassigned on " + fmtDate(re.at) + " — the only assignment date Sales OS actually records."}>reassigned {fmtDate(re.at)}</span>
+                    : t.createdAt ? <span className="text-slate-400"
+                        title="When the task row was created. Sales OS records no separate assignment date, so a task reassigned later still shows when it was first written.">added {fmtDate(t.createdAt)}</span> : null}
+                  {u
+                    ? <span className="text-slate-500 truncate max-w-[26rem]" title={fmtDate(u.at) + " — " + u.text}>
+                        last update {fmtDate(u.at)} — {u.text}
+                      </span>
+                    : <span className="text-slate-300 italic" title="Nothing has been recorded against this task since it was written. That is a recording gap, not necessarily a lack of progress.">no update logged</span>}
+                </p>
+              );
+            })()}
           </div>
           {mayAct && t.status === "open" && <Btn size="sm" kind="primary" onClick={() => startTask(t)}><Play size={12} /> Start</Btn>}
           {mayAct && t.status === "doing" && <>
@@ -12057,6 +12239,219 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
     );
   };
 
+  /* ═══ ADMIN: TEAM TASK OVERVIEW ════════════════════════════════════════
+     The counts are computed over `scoped`, NOT over the list below. Company,
+     project and search narrow it; person, status, due window and "show done"
+     do not. Counting over the filtered list would collapse the table to one
+     row with one non-zero number the instant a cell was clicked, which looks
+     exactly like data loss. */
+  const scoped = useMemo(() => tasks.filter((t) =>
+    (companyF === "all" || t.companyId === companyF) &&
+    (projectF === "all" || (projectF === "none" ? !t.dealId : t.dealId === projectF)) &&
+    hits(t)), [tasks, companyF, projectF, needle, companyById, dealById]);
+
+  /* One assign-once pass, not nine parallel filters — nine filters is how a
+     dashboard ends up with counts that do not add up. Each task increments
+     its owner's row once and each axis independently. */
+  const counts: any = useMemo(() => {
+    const blank = () => { const o: any = { total: 0 }; for (const c of CAT_DEFS) o[c.key] = 0; return o; };
+    const rows = new Map<string, any>(), tot = blank();
+    for (const t of scoped) {
+      const key = !t.assignee ? "__none__" : (userById.has(t.assignee) ? t.assignee : "__off__");
+      const r = rows.get(key) || blank();
+      r.total++; tot.total++;
+      for (const c of CAT_DEFS) if (c.test(t, ctx)) { r[c.key]++; tot[c.key]++; }
+      rows.set(key, r);
+    }
+    return { rows, tot };
+  }, [scoped, users, today]);
+
+  /* Clicking a number sets every filter it implies at once, so the bar can
+     never say something different from the headline. */
+  const drill = (person, k) => {
+    /* Explicitly pinned, because "Everyone × Total assigned" sets every
+       filter to its default and would otherwise read as a dead click. */
+    setPinned(true);
+    setPersonF(person);
+    setCat(k);
+    setStatusF("all"); setDueWin("all");      // the category IS the filter
+    /* A Completed drill leaves the checkbox alone and lets effShowDone
+       carry it, so the box reads checked-and-locked rather than ticked and
+       apparently ignorable. A Total drill genuinely includes done work, so
+       there the box is ticked and stays the user's to untick. */
+    setShowDone(k === "all");
+    setGroup(person === "all" ? "person" : "due");
+    if (typeof window !== "undefined") window.scrollTo(0, 0);
+  };
+  /* Two different intents, so two functions.
+
+     "Back to the overview" means exactly that: drop the person too, or the
+     panel never comes back and the button lies.
+
+     A Mine/Team click only means "show me that scope". It must not discard
+     a person selection or untick "show done" — both are ordinary controls
+     that predate this feature. It does drop a sentinel, because no other
+     scope renders an option for one. */
+  const clearDrill = () => {
+    setCat("all"); setStatusF("all"); setDueWin("all"); setPinned(false);
+    setPersonF("all"); setShowDone(false);
+  };
+  const leaveOverview = () => {
+    setCat("all"); setStatusF("all"); setDueWin("all"); setPinned(false);
+    if (String(personF).startsWith("__")) setPersonF("all");
+  };
+  /* Under the overview the numbers come first; the list appears once a
+     number has been clicked, or a filter set by hand. */
+  const drilled = pinned || cat !== "all" || personF !== "all" || statusF !== "all" || dueWin !== "all";
+  const listOpen = !ov || drilled;
+
+  const rowsForTable = useMemo(() => {
+    if (!ov) return [];
+    const people = (users || [])
+      .filter((u) => u.active !== false || (counts.rows.get(u.id) || {}).total)
+      .map((u) => ({ id: u.id, name: u.name, inactive: u.active === false }));
+    const extra = [{ id: "__none__", name: "Unassigned", flag: true },
+                   { id: "__off__", name: "Owner not on the roster", flag: true }]
+      .filter((x) => (counts.rows.get(x.id) || {}).total);
+    /* Triage order, not alphabetical: the longest overdue list is the thing
+       a manager opens this screen to find. */
+    const key = (r) => (counts.rows.get(r.id) || { overdue: 0 }).overdue;
+    return [...people.sort((a, b) => (key(b) - key(a)) || String(a.name).localeCompare(String(b.name))), ...extra];
+  }, [ov, users, counts]);
+
+  /* "No deadline" earns its column: without it the due-date cells only add
+     up to a row's outstanding work when nobody has an undated task, and the
+     legend would be stating an identity the table cannot satisfy. */
+  const MATRIX_COLS = [
+    ["total", "Total assigned"], ["overdue", "Overdue"], ["today", "Due today"],
+    ["upcoming", "Upcoming"], ["nodate", "No deadline"],
+    ["doing", "In progress"], ["done", "Completed"],
+  ];
+
+  const Num = ({ n, person, k, bold }) => (n
+    ? <button type="button" onClick={() => drill(person, k)}
+        className={cls("font-mono tabular-nums hover:underline hover:text-blue-600", bold && "font-semibold text-slate-800")}>{n}</button>
+    : <span className="font-mono tabular-nums text-slate-300">0</span>);
+
+  const TeamOverview = () => {
+    const T: any = counts.tot;
+    /* A guard rail, not a proof. As the classifier stands these three sums
+       hold by construction, so they will not fire today; they exist to
+       catch a later edit that breaks the partitioning — dropping a status
+       clause from a due-date test, or widening two categories so they
+       overlap. Cheap, and it fails loudly instead of quietly rendering
+       eight confident numbers. */
+    const sums = {
+      status: T.open + T.doing + T.done === T.total,
+      due: T.overdue + T.today + T.upcoming + T.nodate === T.open + T.doing,
+      rows: [...counts.rows.values()].reduce((a, r) => a + r.total, 0) === scoped.length,
+    };
+    const reconciles = sums.status && sums.due && sums.rows;
+    const tile = (k) => {
+      const c = CAT_BY_KEY[k];
+      return <Stat key={k} label={c.label} value={T[k]} dim={!T[k]} color={k === "overdue" && T[k] ? "red" : "blue"}
+        sub={null} of={null} pct={null}
+        onDrill={T[k] ? () => drill("all", k) : undefined}
+        hint={k === "done" && T.done ? "Includes tasks closed by an admin without the completion checks." : null} />;
+    };
+    return (
+      <div className="space-y-4 mb-5">
+        {!reconciles && (
+          <div className="bg-red-50 border border-red-300 rounded-lg px-3 py-2 text-xs text-red-700">
+            These counts do not reconcile — treat them as unreliable and tell whoever maintains Sales OS.
+          </div>
+        )}
+        {tasks.length >= 1000 && (
+          <div className="bg-amber-50 border border-amber-300 rounded-lg px-3 py-2 text-xs text-amber-800">
+            {tasks.length} task rows loaded. The database returns at most 1000 rows per request, so these totals may be short. Narrow by company or project before trusting them.
+          </div>
+        )}
+
+        <div>
+          <p className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
+            By status · <span className="font-mono text-slate-600">{T.total}</span> tasks
+          </p>
+          <div className="grid gap-2.5 sm:grid-cols-3">{["open", "doing", "done"].map(tile)}</div>
+        </div>
+
+        <div>
+          <p className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
+            By due date — open and in progress only · <span className="font-mono text-slate-600">{T.open + T.doing}</span> tasks
+          </p>
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">{["overdue", "today", "upcoming", "nodate"].map(tile)}</div>
+          <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+            Two readings of the same {T.total} tasks, never added together. A pending task is also overdue, or due today, or upcoming, or undated — one of each, never two. Completed work is left out of the due-date row on purpose, so a task finished late is not counted both as done and as overdue.
+          </p>
+        </div>
+
+        <div>
+          <p className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">Needs an owner</p>
+          <div className="grid gap-2.5 sm:grid-cols-3">
+            {["unassigned", "offroster"].map(tile)}
+            {/* Priority is not a column in this database and is not inferred
+                from anything here — a made-up priority reads as a product
+                decision nobody took. */}
+            <NoSource what="Priority"
+              why="Sales OS records no priority on a task, and none is inferred here. Due date is the only ordering signal, and the grouped lists below are ordered by it." />
+          </div>
+          {!T.unassigned && !T.offroster && (
+            <p className="text-[11px] text-slate-400 mt-1.5">
+              {companyF === "all" && projectF === "all" && !needle
+                ? "Every task has an owner who is on the roster."
+                : "No task matching these filters has lost its owner."}
+              {" "}Both are watched so the first one that does surfaces here instead of disappearing.
+            </p>
+          )}
+        </div>
+
+        <div>
+          <SectionTitle right={null}>Employee-wise summary</SectionTitle>
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            {/* The wrapper is load-bearing: <main> carries overflow-x-hidden,
+                and this column is ~60% of the viewport. */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead><tr className="text-left text-[10.5px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-200 bg-slate-50/60">
+                  <th className="py-2.5 px-4">Employee</th>
+                  {MATRIX_COLS.map(([, l]) => <th key={l} className="py-2.5 px-4">{l}</th>)}
+                </tr></thead>
+                <tbody>
+                  {rowsForTable.map((u) => {
+                    const r = counts.rows.get(u.id) || { total: 0 };
+                    return (
+                      <tr key={u.id} className={cls("border-b border-slate-100 last:border-0", u.flag && "bg-amber-50/40")}>
+                        <td className="py-2.5 px-4">
+                          <span className="flex items-center gap-2">
+                            {!u.flag && <Avatar name={u.name} size="sm" />}
+                            <span className={cls("text-slate-700", u.flag && "text-amber-800 font-medium")}>{u.name}</span>
+                            {u.inactive && <Chip color="amber" className="!py-0 !px-1.5 !text-[10px]">inactive</Chip>}
+                          </span>
+                        </td>
+                        {MATRIX_COLS.map(([k]) => (
+                          <td key={k} className="py-2.5 px-4"><Num n={r[k] || 0} person={u.id} k={k === "total" ? "all" : k} bold={k === "total"} /></td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                  <tr className="border-t border-slate-300 bg-slate-50/60">
+                    <td className="py-2.5 px-4 font-semibold text-slate-700">Everyone</td>
+                    {MATRIX_COLS.map(([k]) => (
+                      <td key={k} className="py-2.5 px-4"><Num n={T[k] || 0} person="all" k={k === "total" ? "all" : k} bold /></td>
+                    ))}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
+            Every number opens the list it counts, and the rows are sorted by overdue first. “In progress” and “Completed” are statuses. “Overdue”, “Due today”, “Upcoming” and “No deadline” are due dates on work that is not yet done, so those four add up to a row's outstanding tasks — its total minus its completed ones — not to its total.
+            {scoped.length > 0 && <> {scoped.filter((t) => lastUpdate(t)).length} of {scoped.length} tasks here have anything recorded against them; the rest read “no update logged”, which means nothing was written down, not that nothing happened.</>}
+          </p>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="max-w-7xl mx-auto grid gap-4 items-start xl:grid-cols-[minmax(0,25rem),minmax(0,1fr)]">
       {/* left: the daily conversation. Sticky and full-height on wide screens,
@@ -12071,12 +12466,26 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
         <h1 className="text-lg font-semibold mr-auto">My Tasks</h1>
         {canTeam && (
           <div className="flex rounded-lg border border-slate-300 overflow-hidden text-xs">
-            {["mine", "team"].map((s) => (
-              <button key={s} onClick={() => setScope(s)} className={cls("px-3 py-1.5 font-medium", scope === s ? "bg-blue-600 text-white" : "bg-white text-slate-600")}>{s === "mine" ? "Mine" : "Team"}</button>
+            {/* Clicking a segment is an explicit "show me this", so it always
+                clears a drill. A remount — coming back from the Deal Room —
+                does not, which is what keeps that round trip intact. */}
+            {["mine", "team", ...(canAllTasks ? ["overview"] : [])].map((s) => (
+              <button key={s} onClick={() => { setScope(s); leaveOverview(); }}
+                title={s === "overview" ? "Every employee's tasks, counted and drillable" : undefined}
+                className={cls("px-3 py-1.5 font-medium", scope === s ? "bg-blue-600 text-white" : "bg-white text-slate-600")}>
+                {s === "mine" ? "Mine" : s === "team" ? "Team" : "Team overview"}
+              </button>
             ))}
           </div>
         )}
-        <label className="text-xs text-slate-500 flex items-center gap-1.5"><input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} /> show done</label>
+        {/* Under a Completed drill the category itself forces finished work
+            into view, so the box is ticked and locked rather than sitting
+            there looking broken. */}
+        <label className={cls("text-xs flex items-center gap-1.5", effShowDone !== showDone ? "text-slate-400" : "text-slate-500")}
+          title={effShowDone !== showDone ? "Locked on: you are looking at completed tasks." : undefined}>
+          <input type="checkbox" checked={effShowDone} disabled={effShowDone !== showDone}
+            onChange={(e) => setShowDone(e.target.checked)} /> show done
+        </label>
         <Btn kind="primary" size="sm" onClick={() => setAdding(true)}><Plus size={13} /> New task</Btn>
       </div>
 
@@ -12090,9 +12499,20 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
           ))}
         </div>
         {canTeam && (
-          <Sel className="w-44" value={personF} onChange={(e) => setPersonF(e.target.value)}>
+          <Sel className="w-48" value={personF} onChange={(e) => { setPersonF(e.target.value); setCat("all"); }}>
             <option value="all">All people</option>
             {users.filter((u) => u.active !== false).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+            {/* An inactive person keeps their OWN id as the option value. A
+                controlled select whose value matches no option falls back to
+                showing "All people" over a filtered list, which is how a
+                drill into an ex-employee would quietly lie. */}
+            {ov && (
+              <optgroup label="Needs attention">
+                <option value="__none__">Unassigned</option>
+                <option value="__off__">Owner not on the roster</option>
+                {users.filter((u) => u.active === false).map((u) => <option key={u.id} value={u.id}>{u.name + " (inactive)"}</option>)}
+              </optgroup>
+            )}
           </Sel>
         )}
         <Sel className="w-48" value={companyF} onChange={(e) => { setCompanyF(e.target.value); setProjectF("all"); }}>
@@ -12103,15 +12523,87 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
           <option value="all">All projects</option>
           <option value="none">Unlinked tasks</option>
           {projectOpts.map((d) => <option key={d.id} value={d.id}>{(d.product || "Untitled project") + " \u00b7 " + (d.did || "")}</option>)}
+          {/* Keep whatever is selected on the list even if the narrowing
+              above dropped it, so the control never renders blank over a
+              filter that is still being applied. */}
+          {projectF !== "all" && projectF !== "none" && !projectOpts.some((d) => d.id === projectF) && (() => {
+            const d = dealById.get(projectF);
+            return <option value={projectF}>{(d ? (d.product || "Untitled project") + " \u00b7 " + (d.did || "") : "This project") + " — no task here"}</option>;
+          })()}
         </Sel>
         <div className="relative">
           <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
           <Input className="w-56 !pl-8" placeholder="Search task, company, project, ID" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>
-        <span className="ml-auto text-xs text-slate-500"><b className="text-slate-800 font-mono tabular-nums">{mine.length}</b> task{mine.length !== 1 ? "s" : ""}</span>
+        {/* Status and due date are separate axes, so they are separate
+            controls. Setting either by hand clears the category, so the
+            headline and the bar can never state two different things. */}
+        {ov && (
+          <Sel className="w-40" value={statusF} onChange={(e) => { setStatusF(e.target.value); setCat("all"); }}>
+            <option value="all">Any status</option>
+            <option value="open">Pending (open)</option>
+            <option value="doing">In progress</option>
+            <option value="done">Completed</option>
+          </Sel>
+        )}
+        {ov && (
+          <Sel className="w-44" value={dueWin} onChange={(e) => { setDueWin(e.target.value); setCat("all"); }}>
+            <option value="all">Any due date</option>
+            <option value="overdue">Overdue</option>
+            <option value="today">Due today</option>
+            <option value="7">Next 7 days</option>
+            <option value="30">Next 30 days</option>
+            <option value="none">No deadline</option>
+            <option value="custom">Custom range…</option>
+          </Sel>
+        )}
+        {ov && dueWin === "custom" && (
+          <span className="flex items-center gap-1.5 text-xs text-slate-500">
+            <Input type="date" className="w-36" value={dueFrom} onChange={(e) => setDueFrom(e.target.value)} />
+            <span>to</span>
+            <Input type="date" className="w-36" value={dueTo} onChange={(e) => setDueTo(e.target.value)} />
+          </span>
+        )}
+        {!(ov && !drilled) && (
+          <span className="ml-auto text-xs text-slate-500"><b className="text-slate-800 font-mono tabular-nums">{mine.length}</b> task{mine.length !== 1 ? "s" : ""}</span>
+        )}
       </div>
+
+      {/* What a clicked number opened. The table counts over company,
+          project and search only, while the list below also honours the
+          person, status and due filters — so when those differ, the two
+          numbers legitimately differ and this strip says why. */}
+      {ov && drilled && (
+        <div className="bg-blue-50 border border-blue-200 rounded-xl px-3 py-2 mb-4 flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-slate-500">Team overview</span>
+          <span className="text-slate-300">›</span>
+          <span className="font-medium text-slate-800">
+            {personF === "all" ? "Everyone"
+              : personF === "__none__" ? "Unassigned"
+              : personF === "__off__" ? "Owner not on the roster"
+              : ((userById.get(personF) || {}).name || "Unknown person")}
+          </span>
+          {cat !== "all" && <><span className="text-slate-300">›</span><span className="font-medium text-slate-800">{CAT_BY_KEY[cat].label}</span></>}
+          {statusF !== "all" && <Chip color="blue" className="">{CAT_BY_KEY[statusF].label}</Chip>}
+          {dueWin !== "all" && <Chip color="blue" className="">{dueWin === "custom" ? dueFrom + " → " + dueTo : (CAT_BY_KEY[dueWin] || { label: dueWin === "7" ? "Next 7 days" : dueWin === "30" ? "Next 30 days" : "No deadline" }).label}</Chip>}
+          <span className="text-slate-500">· <b className="font-mono tabular-nums text-slate-800">{mine.length}</b> task{mine.length !== 1 ? "s" : ""}</span>
+          <Btn size="sm" className="ml-auto" disabled={false} title="" onClick={clearDrill}>Back to the overview</Btn>
+        </div>
+      )}
+
       {tasks.length === 0 && <Empty icon={ListTodo} title="No tasks yet" sub="Tasks arrive from the company chat, Daily Scrum, or by hand — and every one is tied to a company." action={<Btn kind="primary" onClick={() => setAdding(true)}><Plus size={14} /> New task</Btn>} />}
-      {group === "due" && (
+      {ov && !drilled && TeamOverview()}
+      {/* A drill that lands on nothing must say so. The empty state above
+          only fires when the company has no tasks at all, so without this a
+          filtered-to-nothing list renders as a blank page. */}
+      {listOpen && tasks.length > 0 && mine.length === 0 && (
+        <Empty icon={ListTodo} title="Nothing here"
+          sub={(!effShowDone && mineIgnoringDone > 0)
+            ? "Every task matching these filters is complete — tick “show done” above to see them."
+            : "No task matches these filters. Clear one and try again."}
+          action={ov && drilled ? <Btn onClick={clearDrill} disabled={false} className="" title="">Back to the overview</Btn> : null} />
+      )}
+      {listOpen && group === "due" && (
         <div className="space-y-5">
           {buckets.map(([label, list]) => list.length > 0 && (
             <div key={label}>
@@ -12123,7 +12615,7 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
       )}
       {/* Grouped by project: one card per deal, so a salesperson sees the
           whole of what a project is asking of them in one place. */}
-      {group === "project" && (
+      {listOpen && group === "project" && (
         <div className="space-y-5">
           {[...projectGroups, ["none", mine.filter((t) => !t.dealId)]].map(([key, list]) => list.length > 0 && (
             <div key={key} className="bg-white border border-slate-200 rounded-xl p-4">
@@ -12137,17 +12629,24 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
           ))}
         </div>
       )}
-      {(group === "company" || group === "person") && (
+      {listOpen && (group === "company" || group === "person") && (
         <div className="space-y-5">
           {(group === "company"
-            ? [...companies.map((c) => [c.name, mine.filter((t) => t.companyId === c.id)]), ["No company", mine.filter((t) => !t.companyId)]]
-            : users.filter((u) => u.active !== false).map((u) => [u.name, mine.filter((t) => t.assignee === u.id)])
-          ).map(([label, list]) => list.length > 0 && (
-            <div key={label} className="bg-white border border-slate-200 rounded-xl p-4">
+            ? [...companies.map((c) => [{ id: c.id, name: c.name }, mine.filter((t) => t.companyId === c.id)]),
+               [{ id: "__nocomp__", name: "No company" }, mine.filter((t) => !t.companyId)]]
+            : (ov
+                ? [...users.map((u) => ({ id: u.id, name: u.name, inactive: u.active === false })),
+                   { id: "__none__", name: "Unassigned", flag: true },
+                   { id: "__off__", name: "Owner not on the roster", flag: true }]
+                : users.filter((u) => u.active !== false).map((u) => ({ id: u.id, name: u.name }))
+              ).map((u: any) => [u, mine.filter(rowTest(u.id))])
+          ).map(([head, list]: any) => list.length > 0 && (
+            <div key={head.id} className="bg-white border border-slate-200 rounded-xl p-4">
               <p className="text-sm font-semibold text-slate-800 mb-2 flex items-center gap-2">
-                {group === "person" ? <Avatar name={label} size="sm" /> : <Building2 size={14} className="text-slate-400" />}
-                {label}
-                <Chip color="blue">{list.filter((t) => t.status !== "done").length} open</Chip>
+                {group === "person" && !head.flag ? <Avatar name={head.name} size="sm" /> : group === "person" ? null : <Building2 size={14} className="text-slate-400" />}
+                <span className={cls(head.flag && "text-amber-800")}>{head.name}</span>
+                {head.inactive && <Chip color="amber" className="!py-0 !px-1.5 !text-[10px]">inactive</Chip>}
+                <Chip color="blue" className="">{list.filter((t) => t.status !== "done").length} open</Chip>
               </p>
               {/* Under a company, the projects are what distinguish one task
                   from the next — so they become subgroups, not a flat list. */}
