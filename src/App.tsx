@@ -1084,7 +1084,7 @@ export default function App() {
           {tab === "dashboard" && <DashboardView me={me} data={data} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} openDeal={(id) => { setTab("pipeline"); setOpenDealId(id); }} openTasks={openTasksFor} />}
           {tab === "companies" && <CompaniesView me={me} data={data} saveCompanies={saveCompanies} saveDeals={saveDeals} saveTasks={saveTasks} focusCompanyId={focusCompanyId} setFocusCompanyId={setFocusCompanyId} setTab={setTab} />}
           {tab === "pipeline" && <PipelineView me={me} data={data} saveDeals={saveDeals} saveCompanies={saveCompanies} saveTasks={saveTasks} openDealId={openDealId} clearOpenDeal={clearOpenDeal} openTasks={openTasksFor} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} />}
-          {tab === "tasks" && <MyTasksView me={me} data={data} saveTasks={saveTasks} saveScrums={saveScrums} saveDeals={saveDeals} saveCompanies={saveCompanies} focusCompanyId={focusTaskCompanyId} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} />}
+          {tab === "tasks" && <MyTasksView me={me} data={data} saveTasks={saveTasks} saveScrums={saveScrums} saveDeals={saveDeals} saveCompanies={saveCompanies} focusCompanyId={focusTaskCompanyId} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} openDeal={(id) => { setTab("pipeline"); setOpenDealId(id); }} />}
           {tab === "rfqs" && <RfqsView me={me} data={data} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} />}
           {tab === "chatlogs" && <WorkChatLogsView me={me} data={data} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} />}
           {tab === "resources" && <ResourcesView me={me} data={data} saveUsers={saveUsers} openCompany={(id) => { setTab("companies"); setFocusCompanyId(id); }} />}
@@ -11750,7 +11750,13 @@ function WorkWindow({ task: t, data, saveTasks, saveCompanies, onClose, onComple
    the left (free-flowing — it files next steps, marks activities, raises
    tasks), and the live task list on the right, where anything can also be
    finished by plain clicking. Same data, two doors. */
-function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies, openCompany, focusCompanyId }) {
+/* <main key={tab}> remounts every view on every tab change, so clicking a
+   project name and coming back would otherwise reset the grouping, the
+   filters and the scroll position — the exact cost that stops people using
+   the link. Same shape as the dashboard's own filter memory. */
+const TASK_FILTER_KEY = (userId) => "eb.tasks.filters.v1." + (userId || "anon");
+
+function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies, openCompany, openDeal, focusCompanyId }) {
   // `deals` is here so a task raised from this side can name its project —
   // without it every task written here was company-wide, which on a client
   // with several live projects means it reaches none of their deal rooms.
@@ -11763,25 +11769,134 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
   const tomorrow = localISO(new Date(Date.now() + 86400000));
 
   const canTeam = me.role !== "agent";
-  const [group, setGroup] = useState("due"); // due | company | person
-  const [personF, setPersonF] = useState("all");
+
+  /* What this screen looked like when it was last left. Read once, as a
+     plain value rather than state: it seeds the initialisers below and is
+     never consulted again. */
+  const saved = useMemo(() => {
+    try { return JSON.parse(localStorage.getItem(TASK_FILTER_KEY(me.id)) || "null") || {}; }
+    catch (e) { return {}; }
+  }, []);
+
+  const [group, setGroup] = useState(
+    ["due", "company", "project", "person"].includes(saved.group) ? saved.group : "due");
+  const [personF, setPersonF] = useState(canTeam && saved.personF ? saved.personF : "all");
+  // A project the task-to-deal link points at — never a name match.
+  const [projectF, setProjectF] = useState(saved.projectF || "all");
+  const [q, setQ] = useState("");
   /* Arriving from a deal room's "update in My Tasks" lands filtered to that
      client. A plain visit starts unfiltered. It is a useState initialiser
      rather than an effect on purpose: an effect would snap the filter back
      to that client every time this screen re-rendered, so the person could
      never widen it again without leaving and coming back. */
-  const [companyF, setCompanyF] = useState(focusCompanyId || "all");
+  const [companyF, setCompanyF] = useState(focusCompanyId || saved.companyF || "all");
+
+  /* ── THE TASK → PROJECT LINK ───────────────────────────────────────────
+     Resolved through task.dealId and nothing else. A task whose dealId is
+     empty is an unlinked task and says so; it is never attached to a
+     project by matching its company or reading its title, because a client
+     with three live projects would get the wrong one and nobody would be
+     able to tell. */
+  const dealById = useMemo(() => new Map<string, any>((deals || []).map((d) => [d.id, d])), [deals]);
+  const dealOf = (t) => (t.dealId ? dealById.get(t.dealId) || null : null);
+
+  /* Who may follow a project link. The same rule the pipeline board uses to
+     decide what a person can see, so a task can never become a side door
+     into a deal its owner would not be shown. The project's NAME still
+     appears on their own task — that is context for work already assigned
+     to them — but the link is inert. */
+  const reachIds = useMemo(() => (me.role === "agent" ? [me.id]
+    : me.role === "dept_head" ? [me.id, ...teamOf(me, users).map((u) => u.id)]
+    : users.map((u) => u.id)), [me.id, me.role, users]);
+  const rosterIds = useMemo(() => new Set(users.map((u) => u.id)), [users]);
+  const mayOpen = (d) => !!d && !!openDeal
+    && (onDealAny(d, reachIds) || (me.role !== "agent" && !dealPeople(d).some((id) => rosterIds.has(id))));
+
+  // Search covers what someone would actually type: the task, the client,
+  // the project and the Sales OS deal ID.
+  const projectOpts = useMemo(() => {
+    const live = new Set<string>();
+    for (const t of tasks) {
+      if (!t.dealId) continue;
+      if (scope === "mine" && t.assignee !== me.id) continue;
+      if (companyF !== "all" && t.companyId !== companyF) continue;
+      live.add(t.dealId);
+    }
+    return [...live].map((id) => dealById.get(id)).filter(Boolean)
+      .sort((a, b) => String(a.product || "").localeCompare(String(b.product || "")));
+  }, [tasks, dealById, companyF, scope, me.id]);
+
+  /* Sorting a filter result in place is safe; sorting `mine` or `tasks` is not. */
+  const byDue = (list) => [...list].sort((a, b) => ((a.due || "9999") < (b.due || "9999") ? -1 : 1));
+  const groupByDeal = (list) => {
+    const m = new Map();
+    for (const t of list) if (t.dealId) { if (!m.has(t.dealId)) m.set(t.dealId, []); m.get(t.dealId).push(t); }
+    return [...m.entries()].sort((a, b) =>
+      String((dealById.get(a[0]) || {}).product || "").localeCompare(String((dealById.get(b[0]) || {}).product || "")));
+  };
+  /* The heading of a project group. Clickable only where the viewer may open
+     the deal — the same rule the row itself uses, so the two never disagree. */
+  const projectHead = (key) => {
+    if (key === "none") return <span className="text-slate-400 italic font-normal">Unlinked tasks</span>;
+    const d = dealById.get(key);
+    if (!d) return <span className="text-slate-400 italic font-normal">Unknown project</span>;
+    const comp = companies.find((c) => c.id === d.companyId);
+    return (
+      <>
+        {mayOpen(d)
+          ? <button className="text-blue-600 hover:underline" onClick={() => openDeal(d.id)}>{d.product || "Untitled project"}</button>
+          : <span>{d.product || "Untitled project"}</span>}
+        {d.did && <span className="font-mono text-[10px] text-slate-400 font-normal">{d.did}</span>}
+        {comp && group === "project" && <span className="text-[11px] text-slate-400 font-normal">{comp.name}</span>}
+        <Chip color={phaseChip(phaseOfDeal(d))} className="!py-0 !px-1.5 !text-[10px]">{phaseLabel(phaseOfDeal(d))}</Chip>
+      </>
+    );
+  };
+
+  const needle = q.trim().toLowerCase();
+  const hits = (t) => {
+    if (!needle) return true;
+    const d = dealOf(t), c = companies.find((x) => x.id === t.companyId);
+    return [t.title, t.details, c && c.name, d && d.product, d && d.did]
+      .filter(Boolean).join(" ").toLowerCase().includes(needle);
+  };
+
   const mine = tasks.filter((t) =>
     (scope === "mine" ? t.assignee === me.id : true) &&
     (personF === "all" || t.assignee === personF) &&
     (companyF === "all" || t.companyId === companyF) &&
+    (projectF === "all" || (projectF === "none" ? !t.dealId : t.dealId === projectF)) &&
+    hits(t) &&
     (showDone ? true : t.status !== "done"));
+  const projectGroups = groupByDeal(mine);
   const buckets = [
     ["Overdue", mine.filter((t) => t.status !== "done" && t.due && t.due < today)],
     ["Today", mine.filter((t) => t.due === today)],
     ["Tomorrow", mine.filter((t) => t.due === tomorrow)],
     ["Later / no date", mine.filter((t) => (!t.due || t.due > tomorrow) && !(t.status !== "done" && t.due && t.due < today))],
   ];
+
+  /* Remember the view, and put it back. The ref mirrors current state so
+     the unmount write (the one that matters when a project link takes the
+     user to the Deal Room) does not read a stale closure. */
+  const viewRef = useRef(null);
+  viewRef.current = { group, personF, companyF, projectF, showDone, scope: canTeam ? scope : undefined };
+  const scrollY = useRef(0);
+  const persist = (y = null) => {
+    try {
+      localStorage.setItem(TASK_FILTER_KEY(me.id),
+        JSON.stringify({ ...viewRef.current, y: y == null ? scrollY.current : y }));
+    } catch (e) { /* a full or blocked store is not worth breaking the page for */ }
+  };
+  useEffect(() => { persist(); }, [group, personF, companyF, projectF, showDone, scope]);
+  useEffect(() => {
+    const onScroll = () => { scrollY.current = window.scrollY; };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    // Restore after the list has rendered — before that there is nothing
+    // tall enough to scroll.
+    const h = setTimeout(() => { const y = Number(saved.y) || 0; if (y > 0) window.scrollTo(0, y); }, 80);
+    return () => { window.removeEventListener("scroll", onScroll); clearTimeout(h); persist(); };
+  }, []);
 
   const toggle = (t) => saveTasks(tasks.map((x) => x.id === t.id ? { ...x, status: "open", doneAt: null } : x));
 
@@ -11853,6 +11968,8 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
 
   const TaskRow = ({ t }) => {
     const comp = companies.find((c) => c.id === t.companyId);
+    const deal = dealOf(t);
+    const canOpen = mayOpen(deal);
     const who = users.find((u) => u.id === t.assignee);
     const secs = overdueSecs(t);
     const W = t.work || {}, A = t.ai || {};
@@ -11882,8 +11999,22 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
                 </span>
               )}
               {t.escalated && <span className="ml-1.5 text-[10px] text-red-600 uppercase">escalated</span>}</p>
+            {/* Where this task lives. The project is the thing a salesperson
+                navigates by, so it leads; the company sits behind it and the
+                deal code is there for anyone cross-referencing the pipeline. */}
+            <p className="text-xs flex items-center gap-1.5 flex-wrap mt-0.5">
+              {comp && <button className="text-slate-500 hover:underline hover:text-slate-700" onClick={() => openCompany(comp.id)}>{comp.name}</button>}
+              {comp && <span className="text-slate-300">/</span>}
+              {deal
+                ? (canOpen
+                  ? <button className="font-medium text-blue-600 hover:underline" title={"Open the deal room for " + (deal.product || deal.did)}
+                      onClick={() => openDeal(deal.id)}>{deal.product || "Untitled project"}</button>
+                  : <span className="font-medium text-slate-600" title="You do not have access to this project">{deal.product || "Untitled project"}</span>)
+                : <span className="text-slate-400 italic" title="This task is not linked to any deal">Unlinked task</span>}
+              {deal && deal.did && <span className="font-mono text-[10px] text-slate-400">{deal.did}</span>}
+              {deal && <Chip color={phaseChip(phaseOfDeal(deal))} className="!py-0 !px-1.5 !text-[10px]">{phaseLabel(phaseOfDeal(deal))}</Chip>}
+            </p>
             <p className="text-xs text-slate-400 flex items-center gap-1.5 flex-wrap">
-              {comp && <button className="text-blue-600 hover:underline" onClick={() => openCompany(comp.id)}>{comp.name}</button>}
               {who && scope === "team" && <span>{who.name}</span>}
               {(t.windowStart || t.windowEnd) && <span className="font-mono">{t.windowStart || "…"}–{t.windowEnd || "…"}</span>}
               {t.due && <span>due {fmtDate(t.due)}</span>}
@@ -11952,9 +12083,9 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
       {/* the PMS filter bar: grouping toggle · people · companies · count */}
       <div className="bg-white border border-slate-200 rounded-xl p-3 mb-4 flex flex-wrap items-center gap-2.5">
         <div className="flex rounded-lg border border-slate-300 overflow-hidden text-xs">
-          {[["due", "By due date"], ["company", "By company"], ["person", "By person"]].map(([k, l]) => (
+          {[["due", "By due date"], ["company", "By company"], ["project", "By project"], ["person", "By person"]].map(([k, l]) => (
             <button key={k} onClick={() => setGroup(k)} className={cls("px-3 py-1.5 font-medium flex items-center gap-1", group === k ? "bg-blue-600 text-white" : "bg-white text-slate-600")}>
-              {k === "company" ? <Building2 size={12} /> : k === "person" ? <Users size={12} /> : <Clock size={12} />} {l}
+              {k === "company" ? <Building2 size={12} /> : k === "project" ? <Columns size={12} /> : k === "person" ? <Users size={12} /> : <Clock size={12} />} {l}
             </button>
           ))}
         </div>
@@ -11964,10 +12095,19 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
             {users.filter((u) => u.active !== false).map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
           </Sel>
         )}
-        <Sel className="w-48" value={companyF} onChange={(e) => setCompanyF(e.target.value)}>
+        <Sel className="w-48" value={companyF} onChange={(e) => { setCompanyF(e.target.value); setProjectF("all"); }}>
           <option value="all">All companies</option>
           {companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </Sel>
+        <Sel className="w-56" value={projectF} onChange={(e) => setProjectF(e.target.value)}>
+          <option value="all">All projects</option>
+          <option value="none">Unlinked tasks</option>
+          {projectOpts.map((d) => <option key={d.id} value={d.id}>{(d.product || "Untitled project") + " \u00b7 " + (d.did || "")}</option>)}
+        </Sel>
+        <div className="relative">
+          <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+          <Input className="w-56 !pl-8" placeholder="Search task, company, project, ID" value={q} onChange={(e) => setQ(e.target.value)} />
+        </div>
         <span className="ml-auto text-xs text-slate-500"><b className="text-slate-800 font-mono tabular-nums">{mine.length}</b> task{mine.length !== 1 ? "s" : ""}</span>
       </div>
       {tasks.length === 0 && <Empty icon={ListTodo} title="No tasks yet" sub="Tasks arrive from the company chat, Daily Scrum, or by hand — and every one is tied to a company." action={<Btn kind="primary" onClick={() => setAdding(true)}><Plus size={14} /> New task</Btn>} />}
@@ -11981,7 +12121,23 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
           ))}
         </div>
       )}
-      {group !== "due" && (
+      {/* Grouped by project: one card per deal, so a salesperson sees the
+          whole of what a project is asking of them in one place. */}
+      {group === "project" && (
+        <div className="space-y-5">
+          {[...projectGroups, ["none", mine.filter((t) => !t.dealId)]].map(([key, list]) => list.length > 0 && (
+            <div key={key} className="bg-white border border-slate-200 rounded-xl p-4">
+              <p className="text-sm font-semibold text-slate-800 mb-2 flex items-center gap-2 flex-wrap">
+                <Columns size={14} className="text-slate-400" />
+                {projectHead(key)}
+                <Chip color="blue" className="">{list.filter((t) => t.status !== "done").length} open</Chip>
+              </p>
+              <div className="space-y-1.5">{byDue(list).map((t) => <TaskRow key={t.id} t={t} />)}</div>
+            </div>
+          ))}
+        </div>
+      )}
+      {(group === "company" || group === "person") && (
         <div className="space-y-5">
           {(group === "company"
             ? [...companies.map((c) => [c.name, mine.filter((t) => t.companyId === c.id)]), ["No company", mine.filter((t) => !t.companyId)]]
@@ -11993,7 +12149,18 @@ function MyTasksView({ me, data, saveTasks, saveScrums, saveDeals, saveCompanies
                 {label}
                 <Chip color="blue">{list.filter((t) => t.status !== "done").length} open</Chip>
               </p>
-              <div className="space-y-1.5">{list.sort((a, b) => (a.due || "9999") < (b.due || "9999") ? -1 : 1).map((t) => <TaskRow key={t.id} t={t} />)}</div>
+              {/* Under a company, the projects are what distinguish one task
+                  from the next — so they become subgroups, not a flat list. */}
+              {group === "company"
+                ? <div className="space-y-3">
+                    {[...groupByDeal(list), ["none", list.filter((t) => !t.dealId)]].map(([key, sub]) => sub.length > 0 && (
+                      <div key={key}>
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1.5 flex items-center gap-1.5 flex-wrap">{projectHead(key)}</p>
+                        <div className="space-y-1.5 pl-3 border-l-2 border-slate-100">{byDue(sub).map((t) => <TaskRow key={t.id} t={t} />)}</div>
+                      </div>
+                    ))}
+                  </div>
+                : <div className="space-y-1.5">{byDue(list).map((t) => <TaskRow key={t.id} t={t} />)}</div>}
             </div>
           ))}
         </div>
