@@ -71,9 +71,29 @@ export async function askClaude(
 
 export const IMG_MAX_EDGE = 1568;
 
+/** Why a file could not be attached, in words a user can act on. Returns ""
+    when the file is fine. Exported so a caller can say so BEFORE the bytes are
+    read, rather than discovering a silent null afterwards. */
+export const PDF_MAX_BYTES = 4 * 1024 * 1024;
+export function whyNotAttachable(file: File): string {
+  if (!file) return "that was not a file";
+  const mb = (n: number) => (n / 1024 / 1024).toFixed(1) + " MB";
+  if (file.type === "application/pdf") {
+    return file.size > PDF_MAX_BYTES
+      ? "PDF is " + mb(file.size) + " — the limit is " + mb(PDF_MAX_BYTES) + ". Split it, or attach the pages that matter."
+      : "";
+  }
+  if (!file.type || !file.type.startsWith("image/")) {
+    const ext = (file.name || "").split(".").pop();
+    return "only images and PDFs can be read" + (ext ? " — “." + ext + "” cannot be" : "")
+      + ". Save or print it to PDF, or paste a screenshot.";
+  }
+  return "";
+}
+
 export const fileToBlock = (file: File): Promise<any> => new Promise((resolve) => {
   if (file.type === "application/pdf") {
-    if (file.size > 4 * 1024 * 1024) return resolve(null); // too big to post
+    if (file.size > PDF_MAX_BYTES) return resolve(null); // too big to post
     const r = new FileReader();
     r.onload = () => resolve({ type: "document", source: { type: "base64", media_type: "application/pdf", data: String(r.result).split(",")[1] }, _name: file.name || "document.pdf" });
     r.onerror = () => resolve(null);

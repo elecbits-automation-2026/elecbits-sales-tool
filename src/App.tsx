@@ -30,9 +30,10 @@ import {
   wonAt, wonValue,
 } from "./lib/metrics";
 import { searchBrain, brainContext, brainStatus, brainLearn, brainFolders, setBrainFolder } from "./lib/brain";
+import { splitCriteria, criteriaFor, rfqRankOf, isForward, CRITERION_BY_ID } from "./lib/phases";
 import { signInOrUp, signOut, currentAuthEmail, bootstrapFirstAdmin } from "./lib/auth";
 import {
-  askClaude, askWithDrive, fileToBlock, contentText, stripToolLines,
+  askClaude, askWithDrive, fileToBlock, whyNotAttachable, contentText, stripToolLines,
   extractMarkedJSON, withTimeout, setMemoryText, memoryTextFrom, DRIVE_TOOL_PROMPT,
 } from "./lib/ai";
 import * as drive from "./lib/drive";
@@ -2977,7 +2978,7 @@ function rfqBadgeFor(d, rfq, deals) {
 function WonModal({ me, deal: d, deals, saveDeals, companies, saveCompanies, onClose }) {
   const [note, setNote] = useState("");
   const apply = () => {
-    setTemperature(d.id, { from: d.temperature || "cold", to: "won", why: note.trim(), decided: "human", by: me.id });
+    setTemperature(d.id, { from: d.temperature || "cold", to: "won", why: note.trim(), decided: "human", kind: "conversion", by: me.id });
     saveDeals(deals.map((x) => (x.id === d.id
       ? { ...x, stage: "po", updatedAt: nowTS(),
           history: [...(x.history || []), { from: x.stage, to: "po", at: nowTS(), by: me.id, summary: "CLOSED WON. " + note.trim() }],
@@ -3173,17 +3174,34 @@ function CompanyDealsTab({ me, company: c, data, saveDeals, saveTasks, onNew }) 
 /* ── PHASE MOVE CHAT — the big box on every stage change. It digs into the
    sales collateral folder in Drive and asks the right questions for this
    type of client before the card moves. ─────────────────────────────────── */
-const phaseMoveSystem = (d, comp, to, ev) => [
+const phaseMoveSystem = (d, comp, to, ev, split = null) => [
   "You are the STAGE-CHANGE GATE on the Elecbits Sales OS pipeline. A salesperson wants to move a deal to " + to.toUpperCase() + ". Run it like a mature sales manager, not a suggestion machine:",
-  "1. OPEN BY ASKING, never by recommending. One or two sharp questions at a time, grounded in what the move means and what the record already shows:",
-  "   cold→warm: what did the client actually respond to? · warm→rfq: is the requirement being gathered — RFQ link sent, input coming? · →hot: what commercial signal did the client give (pricing ask, timeline, negotiation)? · →won (CLOSED WON): the PO — its reference, value, and what was agreed; that line becomes the deal's closing record, so pin all three down.",
+  "1. OPEN BY ASKING, never by recommending. One or two sharp questions at a time, grounded in what the move means and what the record already shows.",
+  /* The criteria come from src/lib/phases.ts, which is also what the red
+     panel lists and what the server re-checks. One source, so the gate cannot
+     ask for one thing and the panel report another. */
+  (split && split.unmet.length)
+    ? "WHAT THIS MOVE STILL NEEDS — ask about these and nothing else:\n"
+      + split.unmet.map((c, i) => "  " + (i + 1) + ". " + c.need + "\n     Ask: " + c.ask).join("\n")
+    : "Every requirement for this phase is already satisfied by the record. Do NOT interrogate — confirm in one line and close.",
+  (split && split.met.length)
+    ? "ALREADY ESTABLISHED BY THE RECORD — treat as settled and NEVER ask about these:\n"
+      + split.met.map((c) => "  · " + c.need).join("\n")
+    : "",
   "2. While they answer, quietly use the sales COLLATERAL in Drive — search 'collateral', browse the sales folders — to understand what Elecbits has for THIS type of client (industry, size, what they do). Do NOT list or dump files unprompted.",
   "3. Only AFTER their answers give you the real picture: recommend, in a line or two, what to do next and which collateral fits — by file name. The recommendation follows the evidence, never precedes it.",
   "CLIENT: " + comp.name + (comp.industry ? " · " + comp.industry : "") + (comp.orgSize ? " · size " + comp.orgSize : "") + (comp.whatTheyDo ? " — " + comp.whatTheyDo : ""),
   "DEAL: " + d.did + " · currently " + (d.temperature || "cold") + " · ₹" + (d.value || 0),
   ev ? "WHAT IS ALREADY ON THE RECORD (newest first) — use it, never ask for what is written here:\n" + ev : "",
-  "Keep it tight — 2 to 4 questions total, then close. Sharp and specific beats thorough: reference real names, dates and files from the record. When you have what you need, end your reply with:",
-  "PHASE_JSON {\"summary\":\"one line: what the client did that justifies " + to + "\",\"share\":\"collateral to send next, by name — or empty\"}",
+  "Keep it tight. Sharp and specific beats thorough: reference real names, dates and files from the record.",
+  /* The model reports which criteria it believes are now cleared, BY ID. The
+     client re-checks that list against the criteria array before the gate
+     opens, so a reply that waxes lyrical and names no ids cannot open it. */
+  "When — and only when — every requirement above is answered, end your reply with:",
+  "PHASE_JSON {\"summary\":\"one line: what the client did that justifies " + to
+    + "\",\"share\":\"collateral to send next, by name — or empty\",\"met\":[\"the ids you have now cleared\"],\"unmet\":[{\"id\":\"...\",\"what_is_missing\":\"one line\"}]}",
+  "The ids are exactly these: " + ((split && split.unmet.map((c) => c.id).join(", ")) || "(none)")
+    + ". If something is still missing, put it in unmet and do NOT claim it in met — the phase stays where it is and the salesperson is told what is outstanding.",
 ].join("\n");
 
 /* When a deal REACHES a phase, the AI writes what happens next — the next
@@ -3198,6 +3216,107 @@ const stageKickoffSystem = (d, comp, to, ev, contacts) => [
   "2 to 4 tasks for THIS phase only, realistic dues within 14 days.",
 ].join("\n");
 
+/* ─── WHAT TO DO NEXT, PROPOSED ────────────────────────────────────────────
+   The prompt for this (stageKickoffSystem) has existed since the pipeline
+   brain was built and was never wired up, because the first version wrote the
+   tasks unasked: reaching a phase quietly produced four of them, and a move to
+   Cold produced "Research X's current project needs" and three neighbours.
+   The comment that recorded that decision is still in the file.
+
+   So the tasks are a PROPOSAL. Nothing is written until the salesperson ticks
+   it, each row is editable, anything already on the deal under the same title
+   is dropped rather than offered twice, and dismissing writes nothing at all. */
+function PhaseTasksProposal({ me, deal, comp, to, summary, data, saveTasks, onClose }) {
+  const [rows, setRows] = useState(null);     // null = still thinking
+  const [err, setErr] = useState("");
+  const kicked = useRef(false);
+
+  const openOnDeal = (data.tasks || []).filter((t) => t.dealId === deal.id && t.status !== "done");
+  const norm = (x) => String(x || "").toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+
+  useEffect(() => {
+    if (kicked.current) return;
+    kicked.current = true;
+    (async () => {
+      try {
+        const ev = dealEvidence(deal, comp, data.tasks || [], [], [], data.deals);
+        const reply = await askClaude(
+          stageKickoffSystem(deal, comp, to, ev + "\nWhat just earned this move: " + summary, data.contacts),
+          [{ role: "user", content: "Propose the next actions for " + to + "." }]);
+        const v = extractMarkedJSON(reply, "KICKOFF_JSON");
+        const have = new Set(openOnDeal.map((t) => norm(t.title)));
+        const out = [];
+        for (const t of (v && Array.isArray(v.tasks) ? v.tasks : [])) {
+          const title = String((t && t.title) || "").trim();
+          if (!title || have.has(norm(title))) continue;   // already on the deal
+          have.add(norm(title));
+          out.push({ title, due: String((t && t.due) || addDays(todayStr(), 7)).slice(0, 10),
+            assignee: deal.ownerId || me.id, take: true });
+          if (out.length >= 4) break;                      // the cap the prompt asks for
+        }
+        setRows(out);
+      } catch (e) { setErr("Couldn't reach the AI, so there is nothing to propose. The move itself is saved."); setRows([]); }
+    })();
+  }, []);
+
+  const create = () => {
+    const take = (rows || []).filter((r) => r.take && r.title.trim());
+    if (take.length) {
+      saveTasks([...take.map((r) => makeTask({
+        companyId: deal.companyId, dealId: deal.id, assignee: r.assignee || me.id, author: me.id,
+        title: r.title.trim(), due: r.due, source: "system",
+        details: "Opened on the move to " + to.toUpperCase() + ". " + summary,
+      })), ...(data.tasks || [])]);
+    }
+    onClose();
+  };
+
+  const people = (data.users || []).filter((u) => u.active !== false);
+  return (
+    <Modal title={"Moved to " + phaseLabel(to) + " — what happens next?"} onClose={onClose} wide={false} footer={null}>
+      <p className="text-xs text-slate-500 -mt-1 mb-3">
+        The phase change is already saved. These are suggestions for {comp ? comp.name : "this client"} · <span className="font-mono">{deal.did}</span> — nothing is created until you say so.
+      </p>
+      {rows === null && <p className="text-xs text-slate-400 flex items-center gap-1.5"><Loader2 size={12} className="animate-spin" /> reading the deal…</p>}
+      {err && <p className="text-xs text-amber-700 mb-2">{err}</p>}
+      {rows !== null && rows.length === 0 && !err && (
+        <p className="text-xs text-slate-500">Nothing to add — this deal already carries the work this phase needs.</p>
+      )}
+      {rows !== null && rows.length > 0 && (
+        <div className="space-y-2">
+          {rows.map((r, i) => (
+            <div key={i} className="flex items-start gap-2 border border-slate-200 rounded-lg px-2.5 py-2">
+              <input type="checkbox" className="mt-2" checked={r.take}
+                onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, take: e.target.checked } : x)))} />
+              <div className="flex-1 min-w-0 space-y-1.5">
+                <Input value={r.title} className={cls("text-sm", !r.take && "opacity-50")}
+                  onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, title: e.target.value } : x)))} />
+                <div className="flex items-center gap-2">
+                  <Input type="date" className="w-36 text-xs" value={r.due}
+                    onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, due: e.target.value } : x)))} />
+                  <Sel className="w-44 text-xs" value={r.assignee}
+                    onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, assignee: e.target.value } : x)))}>
+                    {people.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}
+                  </Sel>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-2 mt-4">
+        <span className="text-[11px] text-slate-400 mr-auto">
+          {rows ? rows.filter((r) => r.take).length : 0} of {rows ? rows.length : 0} will be created
+        </span>
+        <Btn onClick={onClose} disabled={false} className="" title="">No thanks</Btn>
+        <Btn kind="primary" onClick={create} disabled={!rows || !rows.some((r) => r.take)} className="" title="">
+          <Plus size={13} /> Create the ticked
+        </Btn>
+      </div>
+    </Modal>
+  );
+}
+
 function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompanies, onClose }) {
   const { companies } = data;
   const d = move.deal;
@@ -3209,12 +3328,33 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
   const [ready, setReady] = useState(null);   // PHASE_JSON when the gate is satisfied
   const [skip, setSkip] = useState(false);
   const [manual, setManual] = useState("");
+  /* What this move needs, and what the record already proves. Computed once
+     from src/lib/phases.ts before the first AI turn, so the gate never asks
+     for something the tool can already see. */
+  const [split, setSplit] = useState(null);
+  const [proposeFor, setProposeFor] = useState(null);   // {deal, to, summary} once the move lands
+  const isForwardMove = isForward(phaseOfDeal(d), move.to);
+  const [stillMissing, setStillMissing] = useState([]);  // ids the AI says are outstanding
+  const [rejected, setRejected] = useState([]);          // files that could not be attached
   const [atts, setAtts] = useState([]);       // pasted/uploaded evidence for the gate
   const fileRef = useRef(null);
   const bodyRef = useRef(null);
   const kicked = useRef(false);
   const evRef = useRef("");
-  const addFiles = (files) => { [...files].forEach((f) => fileToBlock(f).then((b) => b && setAtts((a) => [...a, b]))); };
+  const splitRef = useRef(null);
+  /* A file that cannot be read is REPORTED, never dropped. The old line did
+     `.then((b) => b && setAtts(...))`, so a .msg email, a .docx MoM or a PO
+     scan over 4 MB disappeared while the salesperson believed the gate had
+     seen it — against a brief that names exactly those formats as evidence. */
+  const addFiles = (files) => {
+    const list = [...files];
+    const bad = list.map((f) => ({ name: f.name || "that file", why: whyNotAttachable(f) })).filter((x) => x.why);
+    if (bad.length) setRejected((r) => [...r, ...bad]);
+    list.filter((f) => !whyNotAttachable(f)).forEach((f) => fileToBlock(f).then((b) => {
+      if (b) setAtts((a) => [...a, b]);
+      else setRejected((r) => [...r, { name: f.name || "that file", why: "could not be read" }]);
+    }));
+  };
   const onPaste = (e) => {
     const files = [...(e.clipboardData?.items || [])].map((it) => it.getAsFile && it.getAsFile()).filter(Boolean);
     if (files.length) { e.preventDefault(); addFiles(files); }
@@ -3245,14 +3385,29 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
           rfqL && rfqL.link && (rfqL.link.response || {}).need ? "RFQ input from the client: " + rfqL.link.response.need : "",
           research ? "Research: " + research.about : "",
         ].filter(Boolean).join("\n");
+        /* The mechanical half of "don't ask what we already know". Same loads
+           the gate was already doing — no extra fetch. */
+        const sp = splitCriteria(phaseOfDeal(d), move.to, {
+          deal: d, company: comp, tasks: data.tasks || [], touches: tch, commitments: cms,
+          rfqLink: rfqL && rfqL.link, contact: dealContact(d, comp, data.contacts),
+          research: (research && research.about) || "", context: d.context || "", atts: [],
+        });
+        splitRef.current = sp;
+        setSplit(sp);
       } catch (e) { evRef.current = ""; }
       try {
-        const { reply, notes } = await askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current),
+        const { reply, notes } = await askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
           [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." }]);
         const opener = stripToolLines(String(reply).replace(/PHASE_JSON[\s\S]*$/, "")).trim() + (notes.length ? "\n\n" + notes.map((n) => "🔎 " + n).join("\n") : "");
         setMsgs([{ role: "assistant", content: opener }]);
         logClientChat(me.id, d.companyId, "stage gate → " + move.to, [{ role: "assistant", content: opener }]);
-      } catch (e) { setMsgs([{ role: "assistant", content: "Couldn't reach the AI — use “skip the chat” below and move it with a line." }]); }
+      } catch (e) {
+        /* Pointing a sales user at a button they no longer have would be a
+           lie, and they are genuinely blocked while the AI is down. */
+        setMsgs([{ role: "assistant", content: me.role === "admin"
+          ? "Couldn't reach the AI. You can still set the phase with “admin override” below — it will be recorded as a correction."
+          : "Couldn't reach the AI, so the gate cannot run and this deal stays where it is. Try again in a moment, or ask an admin to set the phase." }]);
+      }
       setBusy(false);
     })();
   }, []);
@@ -3270,7 +3425,7 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
     const next = [...msgs, { role: "user", content, display, atts: sentAtts }];
     setMsgs(next); setBusy(true);
     try {
-      const { reply, notes } = await askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current),
+      const { reply, notes } = await askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
         [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." },
          ...next.map((m) => ({ role: m.role, content: m.content }))]);
       const v = extractMarkedJSON(reply, "PHASE_JSON");
@@ -3278,45 +3433,104 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
         + (notes.length ? "\n\n" + notes.map((n) => "🔎 " + n).join("\n") : "");
       setMsgs([...next, { role: "assistant", content: shown }]);
       logClientChat(me.id, d.companyId, "stage gate → " + move.to, [{ role: "user", content: display, atts: sentAtts }, { role: "assistant", content: shown }]);
-      if (v && v.summary) setReady(v);
-    } catch (e) { setMsgs([...next, { role: "assistant", content: "Lost the AI mid-chat — try again, or skip the chat below." }]); }
+      /* THE GATE DOES NOT TAKE THE MODEL'S WORD FOR IT. A summary alone used
+         to be enough to unlock Confirm. Now the reply must account for every
+         outstanding criterion by id: anything it neither clears nor explains
+         keeps the gate shut. A reply that is eloquent and names no ids
+         therefore cannot open it, which is the whole point of having the
+         criteria as data. */
+      if (v && v.summary) {
+        const need = (splitRef.current ? splitRef.current.unmet : []).map((c) => c.id);
+        const claimed = new Set((Array.isArray(v.met) ? v.met : []).map(String));
+        const flagged = new Set((Array.isArray(v.unmet) ? v.unmet : [])
+          .map((u) => String(u && u.id ? u.id : u)));
+        const outstanding = need.filter((id) => !claimed.has(id) || flagged.has(id));
+        setStillMissing(outstanding);
+        if (!outstanding.length) setReady(v);
+        else setReady(null);
+      }
+    } catch (e) {
+      setMsgs([...next, { role: "assistant", content: me.role === "admin"
+        ? "Lost the AI mid-chat — try again, or use “admin override” below."
+        : "Lost the AI mid-chat — try again. The deal stays where it is until the gate is answered." }]);
+    }
     setBusy(false);
   };
 
-  const apply = (summary, share) => {
-    setTemperature(d.id, { from: d.temperature || "cold", to: move.to, why: summary, evidence: share || "", decided: "human", by: me.id });
-    if (move.to === "won") {
-      // Closed Won through the same chat gate: the PO line is the record.
-      const moved = deals.map((x) => (x.id === d.id
-        ? { ...x, stage: "po", updatedAt: nowTS(),
-            history: [...(x.history || []), { from: x.stage, to: "po", at: nowTS(), by: me.id, summary: "CLOSED WON. " + summary }],
-            tempHistory: [...(x.tempHistory || []), { from: d.temperature || "cold", to: "won", why: summary, decided: "human", at: nowTS() }] }
-        : x));
-      saveDeals(moved);
-      const c0 = companies.find((x) => x.id === d.companyId);
-      if (c0 && saveCompanies) saveCompanies(data.companies.map((x) => (x.id === c0.id
-        ? { ...x, activity: [...(x.activity || []), { at: nowTS(), by: me.id, text: "Deal " + d.did + " CLOSED WON. " + summary }] } : x)));
-      onClose();
-      return;
-    }
-    const moved = deals.map((x) => (x.id === d.id
-      ? { ...x, temperature: move.to, temperatureAt: nowTS(), temperatureWhy: summary, updatedAt: nowTS(),
-          tempHistory: [...(x.tempHistory || []), { from: d.temperature || "cold", to: move.to, why: summary, evidence: share || "", decided: "human", at: nowTS() }] }
-      : x));
+  const apply = (summary, share, opts: any = {}) => {
+    /* ONE write path for every outcome. The won branch used to duplicate the
+       whole thing, and the two copies had already drifted — the won copy
+       wrote no `evidence` and a different history entry. The phase of record
+       is set by sales.move_phase (which also writes the deal_moves row a win
+       is dated from); local state is patched to match so the board does not
+       wait for a refresh. */
+    const kind = opts.kind || (isForwardMove ? "conversion" : "regression");
+    /* ai_confirmed is written for the first time here: a gate that actually
+       passed. Before this, a passed gate and a bypass both wrote 'human' and
+       were indistinguishable for ever after. */
+    const decided = opts.decided || (ready ? "ai_confirmed" : "human");
+    const manifest = atts.map((a) => ({
+      name: a._name || "attachment",
+      mime: (a.source && a.source.media_type) || a.type || "",
+    }));
+    const criteria = {
+      met: (split ? split.met.map((c) => c.id) : []),
+      unmet: stillMissing,
+      /* What the SERVER can verify on its own, claimed explicitly so
+         move_phase can reject a claim the record does not support. The prose
+         criteria are never claimed here — they are a human judgement and the
+         audit row says so. */
+      server_checked: (split ? split.met.map((c) => c.id) : []).filter((id) => !!(CRITERION_BY_ID[id] || {}).probe),
+      rules: 1,
+    };
+    setTemperature(d.id, {
+      from: phaseOfDeal(d), to: move.to, why: summary, evidence: share || "",
+      decided, kind, by: me.id, criteria, attachments: manifest,
+    });
+
+    const entry = { from: phaseOfDeal(d), to: move.to, why: summary, evidence: share || "",
+      decided, kind, at: nowTS(), by: me.id, attachments: manifest, criteria };
+    const moved = deals.map((x) => (x.id !== d.id ? x : {
+      ...x,
+      ...(move.to === "won"
+        ? { stage: "po",
+            history: [...(x.history || []), { from: x.stage, to: "po", at: nowTS(), by: me.id, summary: "CLOSED WON. " + summary }] }
+        : { temperature: move.to, temperatureAt: nowTS(), temperatureWhy: summary }),
+      updatedAt: nowTS(),
+      tempHistory: [...(x.tempHistory || []), entry],
+    }));
     saveDeals(moved);
-    onClose();
-    // Reaching a phase used to make the AI write an opening step and up to
-    // four tasks here, unasked. That is where most of the noise came from —
-    // a move to Cold quietly produced "Research X's current project needs"
-    // and three neighbours of it. The move is the move; what to do about it
-    // is the salesperson's call, with "Suggest tasks" in the deal room when
-    // they want a second opinion.
+
+    const c0 = companies.find((x) => x.id === d.companyId);
+    if (c0 && saveCompanies) saveCompanies(data.companies.map((x) => (x.id !== c0.id ? x : {
+      ...x,
+      activity: [...(x.activity || []), { at: nowTS(), by: me.id,
+        text: move.to === "won"
+          ? "Deal " + d.did + " CLOSED WON. " + summary
+          : (kind === "correction" ? "Deal " + d.did + " phase CORRECTED to " + move.to.toUpperCase() + " by an admin. " + summary
+            : "Deal " + d.did + " moved to " + move.to.toUpperCase() + ". " + summary) },
+      ],
+    })));
+
+    /* Section 3.8: the next tasks are PROPOSED, never written unasked. The
+       prompt for them has existed since the feature was first built and was
+       deliberately left unwired — reaching a phase used to produce four
+       tasks nobody asked for, which is where the noise came from. */
+    if (kind !== "correction") setProposeFor({ deal: { ...d, temperature: move.to }, to: move.to, summary });
+    else onClose();
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 md:p-6" onClick={onClose}>
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl flex flex-col overflow-hidden"
         style={{ height: "min(85vh, 46rem)" }} onClick={(e) => e.stopPropagation()}>
+        {/* The move is already saved by the time this shows; it proposes the
+            follow-up work and writes nothing unless it is ticked. */}
+        {proposeFor && (
+          <PhaseTasksProposal me={me} deal={proposeFor.deal} comp={comp} to={proposeFor.to}
+            summary={proposeFor.summary} data={data} saveTasks={saveTasks}
+            onClose={() => { setProposeFor(null); onClose(); }} />
+        )}
 
         {/* header: who, and which move */}
         <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/60">
@@ -3333,6 +3547,43 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
           <p className="text-[11px] text-slate-500 mt-1">{target[2]} The gate checks the collateral in Drive and asks what earned this move.</p>
         </div>
 
+        {/* What this move needs, from src/lib/phases.ts — the same list the
+            server re-checks. Shown before the first answer so the salesperson
+            can attach one document that clears several at once instead of
+            answering them one at a time. */}
+        {split && (split.unmet.length > 0 || split.met.length > 0) && (
+          <div className="mx-5 mt-3 rounded-lg border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+            {split.unmet.length > 0 ? (
+              <>
+                <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">What {move.to === "won" ? "closing this" : "this move"} needs</p>
+                <ul className="mt-1 space-y-0.5">
+                  {split.unmet.map((c) => (
+                    <li key={c.id} className="text-xs text-slate-700 flex items-start gap-1.5">
+                      <span className={cls("mt-[5px] w-1.5 h-1.5 rounded-full flex-none",
+                        stillMissing.includes(c.id) ? "bg-red-500" : "bg-slate-300")} />
+                      <span>{c.need}
+                        {c.evidence.length > 0 && <span className="text-slate-400"> — {c.evidence.join(", ")} all count as evidence</span>}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              <p className="text-xs text-green-800 flex items-center gap-1.5"><CheckCircle2 size={13} /> The record already satisfies every requirement for this phase.</p>
+            )}
+            {split.met.length > 0 && (
+              <p className="text-[11px] text-slate-400 mt-1.5">
+                Already on the record, so you will not be asked: {split.met.map((c) => c.need.replace(/\.$/, "")).join(" · ")}
+              </p>
+            )}
+            {/* 56 of 66 deals have no phase history at all, so an empty
+                "already established" list is the norm, not a bug. Say so. */}
+            {split.met.length === 0 && split.unmet.length > 0 && (
+              <p className="text-[11px] text-slate-400 mt-1.5">Nothing on this project's record answers any of these yet.</p>
+            )}
+          </div>
+        )}
+
         {/* the conversation */}
         <div ref={bodyRef} className="flex-1 min-h-0 overflow-y-auto px-5 py-4 space-y-3">
           {msgs.map((m, i) => (
@@ -3343,6 +3594,34 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
           ))}
           {busy && <p className="text-xs text-slate-400 flex items-center gap-1.5"><Loader2 size={12} className="animate-spin" /> reading the collateral…</p>}
         </div>
+
+        {/* The gate said no. The brief asks that the phase be retained and the
+            missing requirements clearly communicated — this is that, by id, so
+            it says the same thing the prompt asked and the server would check. */}
+        {!ready && stillMissing.length > 0 && (
+          <div className="mx-5 mb-2 border border-red-300 bg-red-50 rounded-lg px-3.5 py-2.5">
+            <p className="text-xs font-semibold text-red-800 flex items-center gap-1.5">
+              <AlertTriangle size={13} /> Not yet — the deal stays {phaseLabel(phaseOfDeal(d))}
+            </p>
+            <ul className="mt-1 space-y-0.5">
+              {stillMissing.map((id) => (
+                <li key={id} className="text-xs text-red-900">· {(CRITERION_BY_ID[id] || { need: id }).need}</li>
+              ))}
+            </ul>
+            <p className="text-[11px] text-red-700 mt-1">Answer or attach the evidence for these and the gate will open.</p>
+          </div>
+        )}
+
+        {/* a file that could not be read — said out loud, never dropped */}
+        {rejected.length > 0 && (
+          <div className="mx-5 mb-2 border border-amber-300 bg-amber-50 rounded-lg px-3.5 py-2">
+            <p className="text-xs font-semibold text-amber-900">These were not attached</p>
+            {rejected.map((r, i) => (
+              <p key={i} className="text-[11px] text-amber-800">· <b>{r.name}</b> — {r.why}</p>
+            ))}
+            <button onClick={() => setRejected([])} className="text-[11px] text-amber-700 hover:underline mt-0.5">dismiss</button>
+          </div>
+        )}
 
         {/* gate verdict */}
         {ready && (
@@ -3363,7 +3642,8 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
           )}
           <div className="flex items-center gap-2">
             <input ref={fileRef} type="file" multiple className="hidden" onChange={(e) => { addFiles(e.target.files || []); e.target.value = ""; }} />
-            <button title="Attach a file or image" onClick={() => fileRef.current && fileRef.current.click()}
+            <button title="Attach evidence — images and PDFs up to 4 MB. A .msg or .docx cannot be read; print it to PDF or paste a screenshot."
+              onClick={() => fileRef.current && fileRef.current.click()}
               className="text-slate-400 hover:text-blue-600 p-1.5 flex-none"><Paperclip size={16} /></button>
             <Input value={input} onChange={(e) => setInput(e.target.value)} onPaste={onPaste}
               onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }}
@@ -3374,14 +3654,24 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
 
         {/* decide */}
         <div className="px-5 py-3 border-t border-slate-200 bg-slate-50/60 flex items-center gap-2">
-          {skip ? (
+          {/* THE LOCK. This used to let anyone past the gate with eight
+              characters, which made the whole qualification advisory. It is
+              now the admin's override and nothing else: an admin can always
+              answer for a phase, and is recorded as having done so. A sales
+              user has no bypass — if the AI is unreachable the phase stays
+              where it is, which the message below says plainly. */}
+          {me.role === "admin" ? (skip ? (
             <div className="flex items-center gap-2 mr-auto">
-              <Input className="w-72 text-xs" autoFocus value={manual} onChange={(e) => setManual(e.target.value)}
-                placeholder="the reason, in one line (min 8 chars)" />
-              <Btn size="sm" disabled={manual.trim().length < 8} onClick={() => apply(manual.trim(), "")}>Move it</Btn>
+              <Input className="w-80 text-xs" autoFocus value={manual} onChange={(e) => setManual(e.target.value)}
+                placeholder="admin override — why this phase is right (min 20 chars)" />
+              <Btn size="sm" kind="danger" disabled={manual.trim().length < 20} className="" title=""
+                onClick={() => apply(manual.trim(), "", { kind: "correction", decided: "human" })}>Override</Btn>
             </div>
           ) : (
-            <button onClick={() => setSkip(true)} className="text-xs text-slate-400 hover:text-slate-600 mr-auto">skip the chat →</button>
+            <button onClick={() => setSkip(true)} className="text-xs text-slate-400 hover:text-slate-600 mr-auto"
+              title="Set the phase without the gate. Recorded as an administrative correction and kept out of conversion figures.">admin override →</button>
+          )) : (
+            <span className="text-[11px] text-slate-400 mr-auto">Answer the gate to move this deal. An admin can correct a phase without it.</span>
           )}
           <Btn onClick={onClose}>Cancel</Btn>
           <Btn kind={move.to === "won" ? "success" : "primary"} disabled={!ready} onClick={() => apply(ready.summary, ready.share)}>
@@ -3702,8 +3992,142 @@ const realignSystem = (d, comp, taskLines, ev, contacts) => [
   "Emit ops ONLY for changes — untouched tasks need no op. An already-clean list gets an empty ops array.",
 ].join("\n");
 
+/* ─── ADMIN PHASE CORRECTION ───────────────────────────────────────────────
+   Setting a phase to what it should always have said. Distinct from the gate
+   in every way that matters: no qualification, a mandatory justification, any
+   phase in either direction, and recorded as a correction so it never counts
+   as a sale.
+
+   The radio is required because nothing can infer it. "It was never Warm" and
+   "it has cooled to Warm" produce the same column value and mean opposite
+   things to a funnel: the first removes 'ever reached Hot', the second must
+   keep it. Asking is the only honest way to tell them apart. */
+function PhaseCorrectionModal({ me, deal: d, comp, data, saveDeals, saveCompanies, onClose }) {
+  const cur = phaseOfDeal(d);
+  const [to, setTo] = useState("");
+  const [why, setWhy] = useState("");
+  const [mode, setMode] = useState("");        // "never" | "moved"
+  const [restore, setRestore] = useState("hot");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
+  const leavingTerminal = (cur === "won" || cur === "lost") && to && to !== "won" && to !== "lost";
+  const back = to && !isForward(cur, to);
+  const ok = to && why.trim().length >= 20 && (!back || mode) && (!leavingTerminal || restore);
+
+  const run = async () => {
+    if (!ok || busy) return;
+    setBusy(true); setErr("");
+    /* "It was never there" is the retraction; "it moved back" is not. A
+       forward correction is neither — the deal is simply further on than the
+       tool said, and nothing above it needs un-saying. */
+    const retract = back && mode === "never";
+    const kind = back && mode === "moved" ? "regression" : "correction";
+    const entry = { from: cur, to, why: why.trim(), decided: "human", kind, retract, at: nowTS(), by: me.id };
+    const good = await setTemperature(d.id, {
+      from: cur, to, why: why.trim(), decided: "human", kind, retract,
+      by: me.id, restore: leavingTerminal ? restore : undefined,
+      criteria: { met: [], unmet: [], server_checked: [], rules: 1 },
+    });
+    if (!good) {
+      /* The server refused. Say so rather than patching local state into a
+         lie — the next refresh would undo it anyway. */
+      setErr("The database refused the change. Nothing was altered — check that you are signed in as an admin.");
+      setBusy(false);
+      return;
+    }
+    saveDeals((data.deals || []).map((x) => (x.id !== d.id ? x : {
+      ...x,
+      ...(to === "won" ? { stage: "po", history: [...(x.history || []), { from: x.stage, to: "po", at: nowTS(), by: me.id, summary: "CORRECTION: " + why.trim() }] }
+        : cur === "won" ? { stage: "lead", temperature: restore, temperatureAt: nowTS(), temperatureWhy: why.trim() }
+        : to === "lost" ? { lost: true, lostInfo: { summary: why.trim() } }
+        : cur === "lost" ? { lost: false, temperature: restore, temperatureAt: nowTS(), temperatureWhy: why.trim() }
+        : { temperature: to, temperatureAt: nowTS(), temperatureWhy: why.trim() }),
+      updatedAt: nowTS(),
+      tempHistory: [...(x.tempHistory || []), entry],
+    })));
+    if (comp && saveCompanies) saveCompanies((data.companies || []).map((x) => (x.id !== comp.id ? x : {
+      ...x, activity: [...(x.activity || []), { at: nowTS(), by: me.id,
+        text: "Deal " + d.did + " phase CORRECTED " + phaseLabel(cur) + " → " + phaseLabel(to) + " by an admin. " + why.trim() }],
+    })));
+    setBusy(false);
+    onClose();
+  };
+
+  return (
+    <Modal title="Correct the phase" onClose={onClose} wide={false} footer={null}>
+      <div className="-mt-1 mb-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2">
+        <p className="text-xs font-semibold text-red-800">This is an administrative correction, not a sales conversion.</p>
+        <p className="text-[11px] text-red-700 mt-0.5">
+          It changes the project tile and the funnel immediately, and it is deliberately excluded from conversion rates and from anyone's win count. The justification below is the audit record.
+        </p>
+      </div>
+
+      <Lbl className="">Currently</Lbl>
+      <p className="mb-3"><Chip color={phaseChip(cur)} className="">{phaseLabel(cur)}</Chip>
+        {d.temperatureWhy && <span className="text-[11px] text-slate-500 ml-2">{d.temperatureWhy}</span>}</p>
+
+      <Lbl className="">Correct it to</Lbl>
+      <Sel className="w-full mb-3" value={to} onChange={(e) => { setTo(e.target.value); setMode(""); }}>
+        <option value="">choose a phase…</option>
+        {PHASES.filter(([k]) => k !== cur).map(([k, label, note]) => (
+          <option key={k} value={k}>{label} — {note.slice(0, 54)}</option>
+        ))}
+      </Sel>
+
+      {back && (
+        <div className="mb-3 rounded-lg border border-slate-200 px-3 py-2">
+          <Lbl className="">Which of these is true?</Lbl>
+          <label className="flex items-start gap-2 text-xs text-slate-700 mt-1.5 cursor-pointer">
+            <input type="radio" className="mt-0.5" checked={mode === "never"} onChange={() => setMode("never")} />
+            <span><b>It was never {phaseLabel(cur)}</b> — the tool had it filed wrong.
+              <span className="text-slate-400"> Removes that phase from this deal's funnel history.</span></span>
+          </label>
+          <label className="flex items-start gap-2 text-xs text-slate-700 mt-1.5 cursor-pointer">
+            <input type="radio" className="mt-0.5" checked={mode === "moved"} onChange={() => setMode("moved")} />
+            <span><b>It really was {phaseLabel(cur)} and has moved back</b> — the client cooled.
+              <span className="text-slate-400"> Keeps "ever reached {phaseLabel(cur)}" true.</span></span>
+          </label>
+        </div>
+      )}
+
+      {leavingTerminal && (
+        <>
+          <Lbl className="">Bring it back to which live phase?</Lbl>
+          <Sel className="w-full mb-3" value={restore} onChange={(e) => setRestore(e.target.value)}>
+            {PHASES.filter(([k]) => ["cold", "warm", "rfq", "hot"].includes(k)).map(([k, label]) => (
+              <option key={k} value={k}>{label}</option>
+            ))}
+          </Sel>
+          <p className="text-[11px] text-slate-400 -mt-2 mb-3">
+            A won or lost deal keeps its last live phase in the column underneath, so without this it would quietly reappear at whatever it was before.
+          </p>
+        </>
+      )}
+
+      <Lbl className="">Why — this is the audit record</Lbl>
+      <TA rows={3} value={why} onChange={(e) => setWhy(e.target.value)} className=""
+        placeholder="What was actually true, and how you know. e.g. “PO 4417 arrived 12 Oct and was never filed; the deal sat in Warm.”" />
+      <p className={cls("text-[11px] mt-1", why.trim().length >= 20 ? "text-slate-400" : "text-amber-700")}>
+        {why.trim().length}/20 characters minimum. Stored with your name, the old phase, the new phase and the time.
+      </p>
+
+      {err && <p className="text-xs text-red-700 mt-2">{err}</p>}
+      <div className="flex items-center gap-2 mt-4">
+        <Btn onClick={onClose} disabled={false} className="mr-auto" title="">Cancel</Btn>
+        <Btn kind="danger" onClick={run} disabled={!ok || busy} className="" title="">
+          {busy ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />} Correct it
+        </Btn>
+      </div>
+    </Modal>
+  );
+}
+
 function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveCompanies, openCompany, openTasks }) {
   const { users, companies, deals, tasks } = data;
+  const [pickPhase, setPickPhase] = useState(false);
+  const [moveTo, setMoveTo] = useState(null);       // target phase awaiting the gate
+  const [correcting, setCorrecting] = useState(false);
   const d = deals.find((x) => x.id === dealId);
   const comp = d && companies.find((x) => x.id === d.companyId);
   const owner = d && users.find((u) => u.id === d.ownerId);
@@ -4089,7 +4513,8 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
     let cur = moves.length ? (moves[0].from || "cold") : (d.temperature || "cold");
     let curAt = d.createdAt || "";
     for (const m of moves) {
-      segs.push({ phase: cur, from: curAt, to: m.at, why: m.why || "", ai: m.decided === "ai" });
+      segs.push({ phase: cur, from: curAt, to: m.at, why: m.why || "",
+        ai: m.decided === "ai", gated: m.decided === "ai_confirmed", kind: m.kind || "conversion", by: m.by });
       cur = PH_SET.includes(m.to) ? m.to : cur;
       curAt = m.at;
     }
@@ -4144,9 +4569,14 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
     try {
       const v = await judgeTemp();
       if (v.temperature !== d.temperature) {
-        setTemperature(d.id, { from: d.temperature, to: v.temperature, why: v.why || "", decided: "ai", by: me.id });
-        patchDeal({ temperature: v.temperature, temperatureAt: nowTS(), temperatureWhy: v.why || "",
-          tempHistory: [...(d.tempHistory || []), { from: d.temperature, to: v.temperature, why: v.why || "", decided: "ai", at: nowTS() }] });
+        /* kind 'reading': the AI re-read what was already on the record. It
+           moves the deal, and it is not a conversion — nobody sold anything.
+           The reason has a floor because the server requires one; an empty
+           `why` would otherwise be refused and the reassessment lost. */
+        const why = (v.why || "").trim() || "Reassessed from the record by the AI";
+        setTemperature(d.id, { from: d.temperature, to: v.temperature, why, decided: "ai", kind: "reading", by: me.id });
+        patchDeal({ temperature: v.temperature, temperatureAt: nowTS(), temperatureWhy: why,
+          tempHistory: [...(d.tempHistory || []), { from: d.temperature, to: v.temperature, why, decided: "ai", kind: "reading", at: nowTS() }] });
       } else {
         patchDeal({ temperatureAt: nowTS(), temperatureWhy: v.why || d.temperatureWhy });
       }
@@ -4397,7 +4827,16 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
 
         <div className="p-6 grid lg:grid-cols-[1fr,21rem] gap-5 items-start">
         <div className="space-y-5 min-w-0">
-          {/* 0 · WHAT THIS PROJECT IS — the deal's own background, in the
+          {moveTo && (
+          <PhaseMoveChat me={me} move={{ deal: d, to: moveTo }} data={data} deals={deals}
+            saveDeals={saveDeals} saveTasks={saveTasks} saveCompanies={saveCompanies}
+            onClose={() => setMoveTo(null)} />
+        )}
+        {correcting && (
+          <PhaseCorrectionModal me={me} deal={d} comp={comp} data={data}
+            saveDeals={saveDeals} saveCompanies={saveCompanies} onClose={() => setCorrecting(false)} />
+        )}
+        {/* 0 · WHAT THIS PROJECT IS — the deal's own background, in the
               salesperson's words. Every deal-level prompt reads it, so a
               company with three projects stops getting answers about the
               wrong one. Saved on blur; nothing else to press. */}
@@ -4408,6 +4847,42 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
               <Lbl className="mr-auto">What happened</Lbl>
               {rfqB && rfqB.link && rfqB.link.status !== "submitted" && (
                 <button onClick={() => navigator.clipboard?.writeText(rfqUrl(rfqB.link.id))} className="text-xs text-blue-600 hover:underline flex items-center gap-1"><Copy size={11} /> copy the RFQ link</button>
+              )}
+              {/* THE DOOR. Until now the only way to change a phase was to
+                  drag a card on the pipeline board — no button, no menu,
+                  nothing from inside the project. That, rather than
+                  mis-filing, is why most deals have never moved. */}
+              {!d.lost && (
+                <div className="relative">
+                  <button onClick={() => setPickPhase((v) => !v)}
+                    className="text-xs text-blue-600 hover:underline flex items-center gap-1">
+                    <ArrowRight size={11} /> change phase
+                  </button>
+                  {pickPhase && (
+                    <div className="absolute right-0 top-6 z-30 w-60 bg-white border border-slate-200 rounded-lg shadow-lg p-1.5">
+                      <p className="text-[10px] uppercase tracking-wide text-slate-400 px-2 pt-1 pb-1.5">Request a move to</p>
+                      {PHASES.filter(([k]) => k !== phaseOfDeal(d) && k !== "lost").map(([k, label, why]) => (
+                        <button key={k} title={why} onClick={() => { setPickPhase(false); setMoveTo(k); }}
+                          className="w-full text-left px-2 py-1.5 rounded hover:bg-slate-50 flex items-center gap-2">
+                          <Chip color={phaseChip(k)} className="!py-0 !px-1.5 !text-[10px]">{label}</Chip>
+                          {!isForward(phaseOfDeal(d), k) && k !== "won" && (
+                            <span className="text-[10px] text-slate-400">back</span>
+                          )}
+                        </button>
+                      ))}
+                      <p className="text-[10px] text-slate-400 px-2 pt-1.5 pb-1 leading-snug border-t border-slate-100 mt-1">
+                        The gate asks what earned the move and checks the record first.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+              {me.role === "admin" && (
+                <button onClick={() => setCorrecting(true)}
+                  title="Set the phase directly, with a written justification. Recorded as an administrative correction and kept out of conversion figures."
+                  className="text-xs text-slate-400 hover:text-slate-700 hover:underline flex items-center gap-1">
+                  <Settings size={11} /> correct phase
+                </button>
               )}
               <button onClick={reassess} disabled={busyTemp} className="text-xs text-blue-600 hover:underline flex items-center gap-1">
                 {busyTemp ? <Loader2 size={11} className="animate-spin" /> : <Sparkles size={11} />} reassess the phase
@@ -4431,7 +4906,23 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
                       <p key={j} className="text-xs text-slate-600 mt-1 leading-snug flex gap-1.5"><span className="text-slate-300 flex-none">▸</span><span className="min-w-0">{it}</span></p>
                     ))}
                     {!s.items.length && !s.current && <p className="text-xs text-slate-400 mt-1">nothing on the record from this phase.</p>}
-                    {s.why && !s.current && <p className="text-xs text-slate-500 mt-1 leading-snug flex gap-1.5"><span className="text-green-500 flex-none">↳</span><span>moved on{s.ai ? " (AI)" : ""}: {s.why}</span></p>}
+                    {s.why && !s.current && (
+                      <p className="text-xs text-slate-500 mt-1 leading-snug flex gap-1.5">
+                        <span className={cls("flex-none", s.kind === "correction" ? "text-slate-400" : "text-green-500")}>↳</span>
+                        <span>
+                          {/* A correction is not a sale and must never read as
+                              one here. 'ai_confirmed' is the first badge that
+                              can say a gate actually passed, rather than that
+                              somebody typed a line. */}
+                          {s.kind === "correction"
+                            ? <>corrected by {nameOf(s.by) === "nobody" ? "an admin" : nameOf(s.by)}<span className="text-slate-400"> (not a conversion)</span>: </>
+                            : s.kind === "regression" ? <>moved back: </>
+                            : s.kind === "reading" ? <>re-read by the AI: </>
+                            : <>moved on{s.gated ? " (gate passed)" : s.ai ? " (AI)" : ""}: </>}
+                          {s.why}
+                        </span>
+                      </p>
+                    )}
                   </div>
                 </div>
               ))}
@@ -5333,6 +5824,7 @@ function DashFunnel({ data, period, scoped, duesByDeal, show, nameOf, compOf, op
               <thead><tr className="text-left text-[10.5px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-200 bg-slate-50/60">
                 <th className="py-2.5 px-4">Step</th><th className="py-2.5 px-4">Reached</th>
                 <th className="py-2.5 px-4">Went on</th><th className="py-2.5 px-4">Rate</th>
+                <th className="py-2.5 px-4">Corrected</th>
               </tr></thead>
               <tbody>
                 {conv.map((c) => (
@@ -5345,13 +5837,24 @@ function DashFunnel({ data, period, scoped, duesByDeal, show, nameOf, compOf, op
                         ? <span className="text-slate-300 text-xs">—</span>
                         : <span className={cls("font-mono tabular-nums font-semibold", c.rate >= 0.5 ? "text-green-600" : c.rate >= 0.25 ? "text-amber-600" : "text-red-600")}>{Math.round(c.rate * 100)}%</span>}
                     </td>
+                    {/* Shown, not hidden. A correction is excluded from the
+                        rate on purpose, and a reader who cannot see how many
+                        were excluded has no way to judge the rate. */}
+                    <td className="py-2.5 px-4">
+                      {c.corrected
+                        ? <span className="font-mono tabular-nums text-slate-500" title="Projects that reached this phase by an administrative correction. Counted in “reached”, never as an advance.">{c.corrected}</span>
+                        : <span className="text-slate-300 text-xs">—</span>}
+                    </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <p className="text-[11px] text-slate-400 mt-1.5">
+          <p className="text-[11px] text-slate-400 mt-1.5 leading-relaxed">
             “Reached” counts a project that has <em>ever</em> entered that phase, from its phase history — so it never falls when a project moves on.
+            {" "}“Went on” counts only projects that <em>sold</em> their way to the next phase: an administrative correction moves a project and is listed under “Corrected”, never as an advance.
+            {conv.some((c) => c.corrected > 0) && <> A step showing a low rate beside a high correction count is a filing backlog being cleared, not a sales problem.</>}
+            {" "}Moves recorded before phase provenance existed are counted as conversions, because that is what they have always been counted as — they cannot now be told apart.
           </p>
         </div>
 
@@ -9430,9 +9933,10 @@ function CommsTab({ me, company: c, data, saveTasks, saveCompanies, saveDeals })
          themselves are the commitment. */
       if (r.setTemp && r.dealId && w.temperature) {
         const d0 = (data.deals || []).find((x) => x.id === r.dealId);
+        const cwhy = String(w.summary || w.title || "").trim() || "From a logged client conversation";
         setTemperature(r.dealId, { from: (d0 && d0.temperature) || "cold", to: w.temperature,
-          why: w.summary || (w.title || "From a client conversation"), evidence: touch.subject || "",
-          decided: "human", by: me.id });
+          why: cwhy, evidence: touch.subject || "",
+          decided: "human", kind: "conversion", by: me.id });
         patchDealLocal(r.dealId, { temperature: w.temperature, temperatureWhy: w.summary || "", temperatureAt: nowTS() });
       }
 
@@ -10158,7 +10662,8 @@ function RfqLinkModal({ me, data, company, deal, onClose, saveDeals }) {
     setRfq([l, ...(rfq || [])]);
     // An RFQ in flight IS the rfq phase — recorded like any other move.
     if (bound && !bound.lost && ["cold", "warm"].includes(bound.temperature || "cold")) {
-      setTemperature(bound.id, { from: bound.temperature || "cold", to: "rfq", why: "RFQ link sent" + (contact.trim() ? " to " + contact.trim() : ""), decided: "human", by: me.id });
+      setTemperature(bound.id, { from: bound.temperature || "cold", to: "rfq", kind: "conversion",
+        why: "RFQ link sent" + (contact.trim() ? " to " + contact.trim() : "") + " — the requirement is being gathered", decided: "human", by: me.id });
       saveDeals(deals.map((x) => (x.id === bound.id ? { ...x, temperature: "rfq", temperatureAt: nowTS(), temperatureWhy: "RFQ link sent", updatedAt: nowTS(),
         tempHistory: [...(x.tempHistory || []), { from: bound.temperature || "cold", to: "rfq", why: "RFQ link sent", decided: "human", at: nowTS() }] } : x)));
     }
