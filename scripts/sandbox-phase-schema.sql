@@ -113,8 +113,8 @@ create or replace function sales.is_sales_admin() returns boolean
       and d.role in ('admin','dept_head') and d.active
   ) or public.is_admin();
 $$;
--- Shipped in 37-task-read-policy.sql.
-create or replace function sales.auth_person_id() returns uuid
-  language sql stable security definer set search_path = sales, core, public as $$
-  select p.id from core.people p where coalesce(p.auth_id, p.id) = auth.uid() limit 1;
-$$;
+/* sales.auth_person_id() is deliberately NOT created here. It ships in
+   37-task-read-policy.sql, and the sandbox used to pre-create it — which is
+   precisely why 38's dependency on it went unnoticed until the migration hit a
+   production database that had never run 37. The migration now creates it
+   itself (step 0), and leaving it out here is what proves that. */
