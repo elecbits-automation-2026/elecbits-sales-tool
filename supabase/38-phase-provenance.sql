@@ -24,6 +24,28 @@
 --    statements — the second can fail and leave a phase change with no trail.
 -- ═══════════════════════════════════════════════════════════════════════════
 
+-- ─── STEP 0 — A DEPENDENCY THIS FILE USED TO ASSUME ───────────────────────
+-- sales.move_phase() in step 4 reads the caller from sales.auth_person_id().
+-- That function ships in 37-task-read-policy.sql, and on a database where that
+-- file has not been run it DOES NOT EXIST — so every call to move_phase fails
+-- with "function sales.auth_person_id() does not exist" and the app falls back
+-- to the old client-side write on every phase change, silently, without any of
+-- the server-side rules this migration exists to enforce.
+--
+-- That is exactly what happened when steps 1-4 were first applied to
+-- production, and it was only caught because the verification query listed the
+-- functions it expected to find. Created here so this file stands alone.
+--
+-- This is step 1 of 37-task-read-policy.sql and nothing more. That file
+-- documents it as safe in isolation: it only reads. The policy change which
+-- depends on it — narrowing task visibility — is NOT here and is unaffected.
+create or replace function sales.auth_person_id() returns uuid
+  language sql stable security definer set search_path = sales, core, public as $$
+  select p.id from core.people p where coalesce(p.auth_id, p.id) = auth.uid() limit 1;
+$$;
+revoke all on function sales.auth_person_id() from public;
+grant execute on function sales.auth_person_id() to authenticated;
+
 -- ─── STEP 1 — PROVENANCE COLUMNS ──────────────────────────────────────────
 alter table sales.temperature_moves
   add column if not exists kind text not null default 'conversion';
