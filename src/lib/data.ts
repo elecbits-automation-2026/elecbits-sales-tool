@@ -215,8 +215,17 @@ export async function loadWorkspace() {
   const tempsByDeal = new Map<string, any[]>();
   for (const m of tempMoves) {
     const list = tempsByDeal.get(m.deal_id) || [];
+    /* 38-phase-provenance.sql. Without kind and retract here every move
+       reads as a conversion, because this mapper drops unknown columns
+       without complaint — so stageConversion would give one answer before a
+       refresh and another after. `kind` is left undefined rather than
+       defaulted on a database that has not run the migration, so the metric
+       applies its own documented fallback in one place instead of two. */
     list.push({ _id: m.id, from: m.from_temp || "", to: m.to_temp, why: m.why || "",
-      evidence: m.evidence || "", decided: m.decided, by: m.by_id || "", at: m.at });
+      evidence: m.evidence || "", decided: m.decided, by: m.by_id || "", at: m.at,
+      kind: m.kind, retract: !!m.retract,
+      attachments: Array.isArray(m.attachments) ? m.attachments : [],
+      criteria: m.criteria || {} });
     tempsByDeal.set(m.deal_id, list);
   }
   const dealsOut = deals.map((d: any) => ({
@@ -690,17 +699,74 @@ export async function saveDealPlan(dealId: string, stages: any[], meta?: { summa
 }
 
 // Temperature: the deal's current reading plus an append-only move.
-export async function setTemperature(dealId: string, move: { from: string; to: string; why?: string; evidence?: string; decided?: string; by?: string }): Promise<boolean> {
+export async function setTemperature(dealId: string, move: {
+  from: string; to: string; why?: string; evidence?: string; decided?: string; by?: string;
+  /* 38-phase-provenance.sql. `kind` says what the move WAS, which `decided`
+     (who decided it) cannot answer. Defaults to 'conversion' so an untouched
+     caller behaves exactly as it does today. */
+  kind?: string; retract?: boolean;
+  criteria?: any; attachments?: any[];
+  /** Required when leaving won or lost: the live phase to come back to. */
+  restore?: string;
+}): Promise<boolean> {
   const now = new Date().toISOString();
+  const kind = move.kind || "conversion";
+
+  /* THE ONE DOOR. Authorization, the justification minimum, phase legality
+     and the server-side re-check of whatever the caller claims the record
+     proves all live in the function, where a browser cannot reach past them.
+     It also writes the deal row, the audit row and the deal_moves row a win
+     is dated from in a single transaction — the two statements below could
+     previously leave a phase change with no trail. */
+  const { error: rpcErr } = await supabase.rpc(RPC.movePhase, {
+    p_deal: dealId,
+    p_to: move.to,
+    p_kind: kind,
+    p_why: move.why || "",
+    p_retract: !!move.retract,
+    p_decided: move.decided || "human",
+    p_criteria: move.criteria || {},
+    p_attachments: move.attachments || [],
+    p_evidence: move.evidence || null,
+    p_restore: move.restore || null,
+  });
+  if (!rpcErr) return true;
+
+  /* The migration has not been run yet. Fall back to the old pair of writes
+     so this code is safe to deploy BEFORE the database changes — the two have
+     to be able to ship in either order, or a deploy window exists in which
+     nobody can move a phase. Recorded as a gap so the app can say so.
+
+     Only a MISSING FUNCTION falls back. A refusal from the function itself —
+     not an admin, justification too thin, a claim the record does not support
+     — is a real answer and must surface, not be quietly retried around the
+     guard it exists to enforce. */
+  const msg = String((rpcErr as any).message || "");
+  const missing = /could not find the function|does not exist|schema cache|PGRST202/i.test(msg);
+  if (!missing) return ok(rpcErr, "setTemperature.rpc");
+  schemaGaps.add("sales.move_phase — run supabase/38-phase-provenance.sql to enforce phase rules server-side");
+
   const r1 = await tbl(supabase, "deals").update({
-    temperature: ["cold", "warm", "rfq", "hot"].includes(move.to) ? move.to : undefined,
+    temperature: ["cold", "warm", "rfq", "hot"].includes(move.to) ? move.to
+      : (["cold", "warm", "rfq", "hot"].includes(move.restore || "") ? move.restore : undefined),
     temperature_at: now, temperature_why: move.why || null,
   }).eq("id", dealId);
-  const r2 = await tbl(supabase, "temperature_moves").insert({
+  let r2 = await tbl(supabase, "temperature_moves").insert({
     deal_id: dealId, from_temp: move.from || null, to_temp: move.to,
     why: move.why || null, evidence: move.evidence || null,
     decided: move.decided || "ai", by_id: move.by || null, at: now,
+    kind, retract: !!move.retract,
+    attachments: move.attachments || [], criteria: move.criteria || {},
   });
+  /* The provenance columns arrive with the same migration as the function, so
+     on a database with neither they must be dropped rather than lose the move. */
+  if (r2.error && /kind|retract|attachments|criteria/i.test(r2.error.message || "")) {
+    r2 = await tbl(supabase, "temperature_moves").insert({
+      deal_id: dealId, from_temp: move.from || null, to_temp: move.to,
+      why: move.why || null, evidence: move.evidence || null,
+      decided: move.decided || "ai", by_id: move.by || null, at: now,
+    });
+  }
   return ok(r1.error, "setTemperature.deal") && ok(r2.error, "setTemperature.move");
 }
 

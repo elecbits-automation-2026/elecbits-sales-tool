@@ -76,6 +76,10 @@ export const RPC = {
   /** Client contacts. core.contacts is SELECT-only to us; these own the writes. */
   upsertContact: "upsert_contact",
   deleteContact: "delete_contact",
+  /** 38-phase-provenance.sql. The one door a phase change goes through: it
+      reads the caller server-side, enforces who may correct a phase, and
+      writes the deal, the audit row and the win date in one transaction. */
+  movePhase: "move_phase",
 } as const;
 
 /* The client's default schema, set in supabase.ts. A table in this schema is
