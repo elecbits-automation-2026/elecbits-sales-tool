@@ -18,7 +18,9 @@
     "test:rfq": "node scripts/test-rfq-token.mjs",
     "test:digest": "node scripts/test-digest.mjs",
     "test:brain": "node scripts/test-brain.mjs",
-    "test:metrics": "node --experimental-strip-types scripts/test-metrics.mjs"
+    "test:metrics": "node --experimental-strip-types scripts/test-metrics.mjs",
+    "test:phases": "node --experimental-strip-types scripts/test-phases.mjs",
+    "test:phase-db": "node scripts/test-phase-db.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.4",

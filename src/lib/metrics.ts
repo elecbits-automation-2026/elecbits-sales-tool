@@ -206,7 +206,17 @@ export type Deal = {
   lostInfo?: { summary?: string } | null;
   createdAt?: string; updatedAt?: string; product?: string;
   history?: Array<{ from?: any; to?: string; at?: string; by?: string; summary?: string }>;
-  tempHistory?: Array<{ from?: any; to?: string; at?: string; by?: string; why?: string }>;
+  tempHistory?: Array<{
+    from?: any; to?: string; at?: string; by?: string; why?: string;
+    /* 38-phase-provenance.sql. `decided` answers WHO decided (ai | human |
+       ai_confirmed); `kind` answers WHAT THE MOVE WAS. They are orthogonal: a
+       correction can be AI-assisted and a conversion can be waved through, so
+       one column could never carry both. `retract` separates "it cooled" from
+       "it was never there" — only the second un-reaches a phase.
+       Absent on the 20 rows written before the migration; absent reads as
+       'conversion', which is the status quo those rows are already counted as. */
+    kind?: string; retract?: boolean;
+  }>;
   nextStepDue?: string;
 };
 
@@ -351,39 +361,167 @@ export function funnel(deals: Deal[]): FunnelRow[] {
  * stages cannot support one: eight of them are never written, so eight of
  * nine rates would have a zero denominator.
  */
-export function stageConversion(deals: Deal[]): Array<{ from: string; to: string; reached: number; advanced: number; rate: number | null }> {
+export function stageConversion(deals: Deal[]): Array<{ from: string; to: string; reached: number; advanced: number; rate: number | null; corrected: number }> {
   const ORDER = ["cold", "warm", "rfq", "hot", "won"];
+  /* TWO sets, not one filtered set.
+
+     `reached` — ever in this phase or beyond, however it got there. An
+     administrative correction IS included: if a deal really is Hot, the
+     denominator of "Hot → Closed Won" must say so, or the correction would
+     make the next genuine win divide by a number that excludes it.
+
+     `converted` — got there by selling. Corrections are excluded.
+
+     A single `continue` on the move loop does NOT work, and the attempt is
+     the trap here: the current-phase backfill below and the monotonic fold at
+     the end would re-add the same id to the same Set, so a forward correction
+     would still read as an advance through every phase it leapt. The backfill
+     has to be conditional on the deal having no move history at all — which
+     is the legacy case it was written for in the first place. */
   const reached: Record<string, Set<string>> = {};
-  for (const k of ORDER) reached[k] = new Set();
+  const converted: Record<string, Set<string>> = {};
+  for (const k of ORDER) { reached[k] = new Set(); converted[k] = new Set(); }
+
   for (const d of deals || []) {
     if (!d) continue;
-    reached.cold.add(d.id);
-    for (const m of d.tempHistory || []) {
-      if (m && m.to && reached[m.to]) reached[m.to].add(d.id);
+    const moves = (d.tempHistory || []).filter(Boolean)
+      .slice().sort((a, b) => (String(a.at || "") < String(b.at || "") ? -1 : 1));
+
+    /* Per deal first, then merged. `retract` has to be able to UNDO an earlier
+       mark for this deal, and it cannot do that against a shared Set. */
+    const mine = new Set<string>(["cold"]);
+    const sold = new Set<string>(["cold"]);
+    for (const m of moves) {
+      const to = String(m.to || "");
+      if (!reached[to]) continue;                 // 'lost' is not a funnel step
+      if (m.retract) {
+        /* "It was never in that phase." Everything above the phase it is being
+           corrected down to stops being true for this deal. A regression
+           (retract false) leaves the marks: the deal really was Hot, and then
+           it cooled. */
+        const at = ORDER.indexOf(to);
+        for (let k = at + 1; k < ORDER.length; k++) { mine.delete(ORDER[k]); sold.delete(ORDER[k]); }
+      }
+      mine.add(to);
+      if (m.kind !== "correction") sold.add(to);
     }
-    /* The current phase counts as reached even with no move on record —
-       legacy rows imported before temperature_moves existed have none. */
+
+    /* The legacy backfill, now conditional. Written for rows imported before
+       temperature_moves existed, which have no history at all — not for deals
+       whose history says the phase was reached by correction. */
     const cur = phaseOfDeal(d);
-    if (reached[cur]) reached[cur].add(d.id);
-    if (isWon(d)) reached.won.add(d.id);
+    if (reached[cur]) mine.add(cur);
+    if (isWon(d)) mine.add("won");
+    if (!moves.length) {
+      if (converted[cur]) sold.add(cur);
+      if (isWon(d)) sold.add("won");
+    }
+
+    for (const k of mine) reached[k].add(d.id as string);
+    for (const k of sold) converted[k].add(d.id as string);
   }
-  /* A funnel step must be monotonic: whatever reached a later phase
-     necessarily passed through every earlier one. Without this the rates go
-     above 100% — and they did, visibly: a deal won before temperature_moves
-     existed, or imported with no phase history, lands in `won` while nothing
-     ever recorded it entering `hot`, so "Hot → Closed Won" read 200%.
-     Folding each phase forward into the one before it is the honest reading
-     of "ever reached", and it makes a rate over 1 impossible by
-     construction rather than by hoping the history is complete. */
+
+  /* A funnel step must stay monotonic — it is what stopped "Hot → Closed Won"
+     reading 200% when a deal was won with no phase history. Fold both sets, so
+     a rate above 1 remains impossible by construction. */
   for (let i = ORDER.length - 2; i >= 0; i--) {
     for (const id of reached[ORDER[i + 1]]) reached[ORDER[i]].add(id);
+    for (const id of converted[ORDER[i + 1]]) converted[ORDER[i]].add(id);
   }
+
   const out = [];
   for (let i = 0; i < ORDER.length - 1; i++) {
-    const a = reached[ORDER[i]].size, b = reached[ORDER[i + 1]].size;
-    out.push({ from: ORDER[i], to: ORDER[i + 1], reached: a, advanced: b, rate: a ? b / a : null });
+    const from = ORDER[i], to = ORDER[i + 1];
+    /* Denominator: everyone who was ever at `from` or beyond. Numerator: of
+       those, the ones who SOLD their way to `to`. The intersection matters —
+       a deal corrected straight into `to` is in converted[to] only if it also
+       sold its way there, which by construction it did not. */
+    const a = reached[from].size;
+    let advanced = 0;
+    for (const id of converted[to]) if (reached[from].has(id)) advanced++;
+    let corrected = 0;
+    for (const id of reached[to]) if (!converted[to].has(id)) corrected++;
+    out.push({ from, to, reached: a, advanced, rate: a ? advanced / a : null, corrected });
   }
   return out;
+}
+
+/** True when a deal is won ONLY because an admin corrected it there. The
+    newest `won` entry decides: a deal corrected into won and later genuinely
+    re-won is a real win. Used to keep corrections out of win RATIOS while
+    leaving the PO's value in the money figures — a real PO is real revenue,
+    and suppressing it would make revenue disagree with the board. */
+export function wonByCorrection(d: Deal): boolean {
+  if (!isWon(d)) return false;
+  const wins = (d.tempHistory || []).filter((m) => m && m.to === "won");
+  if (!wins.length) return false;
+  const last = wins.slice().sort((a, b) => (String(a.at || "") < String(b.at || "") ? -1 : 1))[wins.length - 1];
+  return !!last && last.kind === "correction";
+}
+
+/* ── TIME IN EACH PHASE ────────────────────────────────────────────────────
+   Lifted from tempVelocity in src/App.tsx, which computed this inline for one
+   card and could not be tested. Same arithmetic, with two changes: the clock
+   is injectable so a test is deterministic, and a phase the deal was never
+   observed in is reported as null rather than as 0 days.
+
+   That distinction is the whole point here. A deal corrected cold → hot spent
+   no observed time in warm or rfq, and reporting "0 days in Warm" would read
+   as "it flew through" when the truth is "it was never recorded there". */
+export type PhaseDuration = { phase: string; days: number | null; observed: boolean };
+
+export function phaseDurations(d: Deal, todayISO?: string): PhaseDuration[] {
+  const LIVE = ["cold", "warm", "rfq", "hot"];
+  const ms: Record<string, number> = { cold: 0, warm: 0, rfq: 0, hot: 0 };
+  const seen: Record<string, boolean> = { cold: true, warm: false, rfq: false, hot: false };
+  const moves = (d && d.tempHistory ? d.tempHistory : []).filter(Boolean)
+    .slice().sort((a, b) => (String(a.at || "") < String(b.at || "") ? -1 : 1));
+  const stamp = (v: any, fallback: number) => {
+    const t = new Date(String(v || "")).getTime();
+    return Number.isFinite(t) ? t : fallback;
+  };
+  const now = todayISO ? stamp(todayISO + "T23:59:59", Date.now()) : Date.now();
+  let cur = "cold";
+  let curAt = stamp(d && d.createdAt, now);
+  let curCorrected = false;
+  for (const m of moves) {
+    const t = stamp(m.at, curAt);
+    if (ms[cur] !== undefined && !curCorrected) ms[cur] += Math.max(0, t - curAt);
+    cur = String(m.to || "");
+    curAt = t;
+    /* A segment that STARTS with a correction was never observed: the deal was
+       filed elsewhere for the whole of it. Count the clock, not the phase. */
+    curCorrected = m.kind === "correction";
+    if (seen[cur] !== undefined && !curCorrected) seen[cur] = true;
+  }
+  const end = d && (d.lost || d.stage === "po") ? stamp(d.updatedAt, now) : now;
+  if (ms[cur] !== undefined && !curCorrected) ms[cur] += Math.max(0, end - curAt);
+  if (seen[cur] !== undefined && curCorrected) seen[cur] = true;   // it IS there now
+  const days = (x: number) => Math.round(x / 86400000);
+  return LIVE.map((k) => ({ phase: k, days: seen[k] ? days(ms[k]) : null, observed: !!seen[k] }));
+}
+
+/** Median observed days in each phase across a book of deals. Median, not
+    mean: one deal parked in Cold for two years would otherwise set the number
+    for every phase. Phases nobody was observed in report null and say how many
+    deals were skipped, rather than averaging a zero nobody measured. */
+export function phaseDwell(deals: Deal[], todayISO?: string): Array<{ phase: string; median: number | null; n: number; unobserved: number }> {
+  const LIVE = ["cold", "warm", "rfq", "hot"];
+  const buckets: Record<string, number[]> = { cold: [], warm: [], rfq: [], hot: [] };
+  const skipped: Record<string, number> = { cold: 0, warm: 0, rfq: 0, hot: 0 };
+  for (const d of deals || []) {
+    if (!d) continue;
+    for (const row of phaseDurations(d, todayISO)) {
+      if (row.observed && row.days != null) buckets[row.phase].push(row.days);
+      else skipped[row.phase]++;
+    }
+  }
+  return LIVE.map((k) => {
+    const xs = buckets[k].slice().sort((a, b) => a - b);
+    const mid = xs.length ? (xs.length % 2 ? xs[(xs.length - 1) / 2]
+      : Math.round((xs[xs.length / 2 - 1] + xs[xs.length / 2]) / 2)) : null;
+    return { phase: k, median: mid, n: xs.length, unobserved: skipped[k] };
+  });
 }
 
 /** Open deals bucketed by how long since anything moved. The thresholds are
@@ -466,6 +604,12 @@ export type PersonRow = {
   open: number; openValue: number;
   leads: number; supporting: number;
   cycleDays: number | null; winRate: number | null;
+  /* Wins the deal only has because an admin corrected it into Won. Kept out of
+     `won` and therefore out of winRate — a correction is not a sale — but its
+     value still lands in `wonValue`, because a real PO is real revenue and
+     hiding it would make this row disagree with the booked total. Disclosed
+     rather than silently dropped. */
+  correctedWins: number;
 };
 
 export function perPerson(deals: Deal[], personIds: string[], from: string, to: string): Record<string, PersonRow> {
@@ -473,6 +617,7 @@ export function perPerson(deals: Deal[], personIds: string[], from: string, to: 
   for (const id of personIds || []) out[id] = {
     id, owned: 0, ownedValue: 0, won: 0, wonValue: 0, lost: 0,
     open: 0, openValue: 0, leads: 0, supporting: 0, cycleDays: null, winRate: null,
+    correctedWins: 0,
   };
   const cycles: Record<string, number[]> = {};
   for (const d of deals || []) {
@@ -484,9 +629,17 @@ export function perPerson(deals: Deal[], personIds: string[], from: string, to: 
     if (inRange(leadAt(d), from, to)) r.leads++;
     if (isOpen(d)) { r.open++; r.openValue += Number(d.value || 0); }
     if (isWon(d) && inRange(wonAt(d), from, to)) {
-      r.won++; r.wonValue += Number(d.value || 0);
-      const c = cycleDays(d);
-      if (c != null) (cycles[r.id] = cycles[r.id] || []).push(c);
+      /* Money always; the count only for a sale. A corrected win contributes
+         no cycle time either — the "cycle" would be the gap until somebody
+         noticed the filing was wrong, which is not a sales cycle. */
+      r.wonValue += Number(d.value || 0);
+      if (wonByCorrection(d)) {
+        r.correctedWins++;
+      } else {
+        r.won++;
+        const c = cycleDays(d);
+        if (c != null) (cycles[r.id] = cycles[r.id] || []).push(c);
+      }
     }
     if (isLost(d) && inRange(lostAt(d) || d.updatedAt, from, to)) r.lost++;
   }
@@ -510,7 +663,10 @@ export function conversionRate(deals: Deal[], from: string, to: string): number 
   let won = 0, lost = 0;
   for (const d of deals || []) {
     if (!d) continue;
-    if (isWon(d) && inRange(wonAt(d), from, to)) won++;
+    /* A corrected win leaves BOTH sides of the ratio. Excluding it from the
+       numerator alone would push the rate DOWN — the opposite error, and a
+       deal nobody sold or lost belongs in neither half. */
+    if (isWon(d) && inRange(wonAt(d), from, to)) { if (!wonByCorrection(d)) won++; }
     else if (isLost(d) && inRange(lostAt(d) || d.updatedAt, from, to)) lost++;
   }
   return won + lost ? won / (won + lost) : null;

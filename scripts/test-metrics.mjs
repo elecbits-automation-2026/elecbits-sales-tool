@@ -17,7 +17,7 @@ import {
   cycleDays, ageDays, pipelineValue, wonValue, quotationValue, invoicedValue,
   funnel, stageConversion, ageing, expectedClosures, lostDeals,
   perPerson, conversionRate, targetFor, attainment, activityActuals,
-  undatedWins,
+  undatedWins, wonByCorrection, phaseDurations, phaseDwell,
 } from "../src/lib/metrics.ts";
 
 let pass = 0, fail = 0;
@@ -450,6 +450,153 @@ const TODAY = "2026-12-17";
     rows.GARVIT.supporting === 1, rows.GARVIT.supporting);
   check("B3: the two people together do not exceed the book",
     rows.AMIT.wonValue + rows.GARVIT.wonValue === 1850000, "ok");
+}
+
+
+/* ── C. PHASE PROVENANCE ───────────────────────────────────────────────────
+   An administrative correction says where a deal IS. It must never say that
+   the deal ADVANCED. 56 of 66 production deals sit in Cold with no history,
+   so a correction sweep is the expected first use of this feature — and
+   before this block, every one of those corrections would have read as a
+   conversion through every phase it leapt.                                 */
+{
+  const at = (iso) => iso + "T10:00:00+05:30";
+  const mk = (id, temp, hist) => ({ id, stage: "lead", value: 100000, ownerId: "A",
+    createdAt: at("2026-01-01"), updatedAt: at("2026-12-01"), temperature: temp, tempHistory: hist });
+
+  /* C1 — the headline case. An admin corrects a cold deal to hot: the deal IS
+     hot, but it converted nothing. */
+  const corrected = mk("c1", "hot", [
+    { from: "cold", to: "hot", at: at("2026-12-20"), kind: "correction", why: "was always hot" },
+  ]);
+  const cc = stageConversion([corrected]);
+  const step = (rows, f) => rows.find((r) => r.from === f);
+  check("C1: a corrected deal counts as REACHING hot",
+    step(cc, "hot").reached === 1, cc);
+  check("C1: ...but advances nothing out of cold",
+    step(cc, "cold").advanced === 0, step(cc, "cold"));
+  check("C1: ...nor out of warm or rfq",
+    step(cc, "warm").advanced === 0 && step(cc, "rfq").advanced === 0, cc);
+  check("C1: every leapt step reports the correction instead",
+    step(cc, "cold").corrected === 1 && step(cc, "warm").corrected === 1
+      && step(cc, "rfq").corrected === 1, cc);
+  check("C1: cold→warm rate is 0%, not 100%",
+    step(cc, "cold").rate === 0, step(cc, "cold").rate);
+
+  /* C2 — THE REGRESSION FENCE. The same move as a genuine conversion must
+     count exactly as it did before this change. If C1 and C2 ever agree,
+     provenance has stopped working. */
+  const sold = mk("c2", "hot", [
+    { from: "cold", to: "warm", at: at("2026-03-01"), kind: "conversion" },
+    { from: "warm", to: "rfq", at: at("2026-06-01"), kind: "conversion" },
+    { from: "rfq", to: "hot", at: at("2026-09-01"), kind: "conversion" },
+  ]);
+  const sc = stageConversion([sold]);
+  check("C2: a genuine climb advances every step",
+    step(sc, "cold").advanced === 1 && step(sc, "warm").advanced === 1
+      && step(sc, "rfq").advanced === 1, sc);
+  check("C2: and reports no corrections", sc.every((r) => r.corrected === 0), sc);
+
+  /* C3 — a move with NO kind at all. The 20 rows written before the migration
+     have none; they must keep counting as they do today, or last quarter's
+     numbers change the day the column lands. */
+  const legacy = mk("c3", "warm", [{ from: "cold", to: "warm", at: at("2026-05-01") }]);
+  check("C3: a pre-migration row with no kind still counts as a conversion",
+    step(stageConversion([legacy]), "cold").advanced === 1, stageConversion([legacy]));
+
+  /* C4 — a deal with no history at all keeps the legacy backfill. */
+  const bare = { id: "c4", stage: "lead", temperature: "rfq", ownerId: "A", createdAt: at("2026-01-01") };
+  check("C4: a deal with no history is still credited from its current phase",
+    step(stageConversion([bare]), "warm").advanced === 1, stageConversion([bare]));
+
+  /* C5 — retraction. "It was never Hot" removes the mark; "it cooled" keeps it. */
+  const retracted = mk("c5", "warm", [
+    { from: "cold", to: "hot", at: at("2026-03-01"), kind: "conversion" },
+    { from: "hot", to: "warm", at: at("2026-12-01"), kind: "correction", retract: true },
+  ]);
+  const rc = stageConversion([retracted]);
+  check("C5: a retraction un-reaches the phase it says was never true",
+    step(rc, "rfq").reached === 0, rc);
+  check("C5: ...and no rate exceeds 1",
+    rc.every((r) => r.rate === null || r.rate <= 1), rc);
+
+  const cooled = mk("c6", "warm", [
+    { from: "cold", to: "hot", at: at("2026-03-01"), kind: "conversion" },
+    { from: "hot", to: "warm", at: at("2026-12-01"), kind: "regression", retract: false },
+  ]);
+  check("C6: a regression KEEPS 'ever reached hot' — the deal really was hot",
+    step(stageConversion([cooled]), "rfq").reached === 1, stageConversion([cooled]));
+  check("C6: a regression is not reported as a correction",
+    stageConversion([cooled]).every((r) => r.corrected === 0), stageConversion([cooled]));
+
+  /* C7 — the funnel is a SNAPSHOT and must move the instant a phase changes,
+     correction or not. Snapshots honour corrections; flows ignore them. */
+  const f = funnel([corrected]);
+  check("C7: funnel counts a corrected deal in its new phase at once",
+    f.find((r) => r.phase === "hot").count === 1, f);
+
+  /* C8 — a win by correction leaves the ratios and stays in the money. */
+  const wonSold = { id: "w1", stage: "po", value: 500000, ownerId: "A",
+    history: [{ to: "po", at: at("2026-12-10") }],
+    tempHistory: [{ to: "won", at: at("2026-12-10"), kind: "conversion" }] };
+  const wonFixed = { id: "w2", stage: "po", value: 700000, ownerId: "A",
+    history: [{ to: "po", at: at("2026-12-11") }],
+    tempHistory: [{ to: "won", at: at("2026-12-11"), kind: "correction" }] };
+  check("C8: wonByCorrection tells the two apart",
+    !wonByCorrection(wonSold) && wonByCorrection(wonFixed), "ok");
+  const rows = perPerson([wonSold, wonFixed], ["A"], "2026-12-01", "2026-12-31");
+  check("C8: only the sold one counts as a win", rows.A.won === 1, rows.A);
+  check("C8: the corrected one is disclosed, not dropped", rows.A.correctedWins === 1, rows.A);
+  check("C8: BOTH POs are booked as revenue — a real PO is real money",
+    rows.A.wonValue === 1200000, rows.A.wonValue);
+  check("C8: winRate is computed from sales only",
+    rows.A.winRate === 1, rows.A.winRate);
+  check("C8: conversionRate excludes a corrected win from both halves",
+    conversionRate([wonFixed], "2026-12-01", "2026-12-31") === null,
+    conversionRate([wonFixed], "2026-12-01", "2026-12-31"));
+  check("C8: ...while a genuine win still rates 100%",
+    conversionRate([wonSold], "2026-12-01", "2026-12-31") === 1, "ok");
+
+  /* C9 — a deal corrected into won and LATER genuinely re-won is a real win. */
+  const reWon = { id: "w3", stage: "po", value: 300000, ownerId: "A",
+    history: [{ to: "po", at: at("2026-12-20") }],
+    tempHistory: [{ to: "won", at: at("2026-12-01"), kind: "correction" },
+                  { to: "won", at: at("2026-12-20"), kind: "conversion" }] };
+  check("C9: the NEWEST won entry decides", !wonByCorrection(reWon), "ok");
+
+  /* ── phase duration ─────────────────────────────────────────────────── */
+
+  /* C10 — a phase the deal was never observed in is null, never 0 days.
+     "0 days in Warm" would read as "it flew through"; the truth is "it was
+     never recorded there". */
+  const dur = phaseDurations(corrected, "2026-12-30");
+  const ph = (rowsIn, k) => rowsIn.find((r) => r.phase === k);
+  check("C10: a leapt phase is unobserved, not zero",
+    ph(dur, "warm").days === null && ph(dur, "warm").observed === false, dur);
+  check("C10: the phase it actually sat in IS counted",
+    ph(dur, "cold").observed === true && ph(dur, "cold").days > 300, ph(dur, "cold"));
+  check("C10: and the corrected-into phase is marked present",
+    ph(dur, "hot").observed === true, ph(dur, "hot"));
+
+  /* C11 — behaviour matches the old tempVelocity on a plain climb. */
+  const climb = phaseDurations(sold, "2026-12-30");
+  check("C11: cold ran Jan→Mar, about 59 days",
+    Math.abs(ph(climb, "cold").days - 59) <= 1, ph(climb, "cold"));
+  check("C11: warm ran Mar→Jun, about 92 days",
+    Math.abs(ph(climb, "warm").days - 92) <= 1, ph(climb, "warm"));
+  check("C11: every live phase is observed on a full climb",
+    climb.every((r) => r.observed), climb);
+  check("C11: the clock is injectable, so the number is deterministic",
+    phaseDurations(sold, "2026-12-30")[3].days === phaseDurations(sold, "2026-12-30")[3].days
+      && ph(phaseDurations(sold, "2026-06-30"), "hot").days === 0, "ok");
+
+  /* C12 — the book-level view discloses its own denominator. */
+  const dwell = phaseDwell([sold, corrected], "2026-12-30");
+  check("C12: warm reports one observed deal and one skipped",
+    ph(dwell, "warm").n === 1 && ph(dwell, "warm").unobserved === 1, ph(dwell, "warm"));
+  check("C12: a phase nobody was observed in reports null, not 0",
+    phaseDwell([corrected], "2026-12-30").find((r) => r.phase === "rfq").median === null,
+    phaseDwell([corrected], "2026-12-30"));
 }
 
 for (const [state, name, got] of results) {
