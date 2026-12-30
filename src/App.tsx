@@ -21,6 +21,7 @@ import {
   mintSopClientId, loadIntakeDrafts, upsertIntakeSession, deleteIntakeSession, sopMigrationPresent,
   loadRfqLinks, loadRequests, loadContacts, saveContact, deleteContact, schemaGaps,
 } from "./lib/data";
+import { createPortal } from "react-dom";
 import { registerClient, registerDeal, registerPeek, registerStatus } from "./lib/register";
 import { belongsToDeal, soleDealId, matchDeal, dealContact, contactLine, nextStepState, dealSignal, onDeal, onDealAny, dealPeople, detachChildren } from "./lib/scope";
 import {
@@ -3317,6 +3318,43 @@ function PhaseTasksProposal({ me, deal, comp, to, summary, data, saveTasks, onCl
   );
 }
 
+/* The gate used to await the AI with no deadline, so an api/claude.js that
+   never answered left a spinner spinning for ever with no way to tell whether
+   it was thinking or dead. A bounded wait turns that into a sentence the
+   person can act on. */
+/* ESCAPE CLOSES ONE THING: THE TOP ONE.
+
+   Every modal here listened on `window` independently, so one Escape fired
+   all of them at once. With the phase picker open over the Deal Room that
+   meant a single keypress closed the picker AND the room behind it — the
+   person loses their place for pressing the obvious key. A stack makes the
+   newest handler the only one that answers, which is what a reader expects
+   "close" to mean and what every other app does. */
+const escStack = [];
+function useEscape(onClose) {
+  useEffect(() => {
+    const entry = { onClose };
+    escStack.push(entry);
+    const onKey = (e) => {
+      if (e.key !== "Escape") return;
+      if (escStack[escStack.length - 1] !== entry) return;   // something is on top of us
+      e.stopPropagation();
+      entry.onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      const i = escStack.indexOf(entry);
+      if (i >= 0) escStack.splice(i, 1);
+    };
+  }, [onClose]);
+}
+
+const withDeadline = (promise, ms, what) => Promise.race([
+  promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error("TIMEOUT:" + what)), ms)),
+]);
+
 function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompanies, onClose }) {
   const { companies } = data;
   const d = move.deal;
@@ -3336,6 +3374,7 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
   const isForwardMove = isForward(phaseOfDeal(d), move.to);
   const [stillMissing, setStillMissing] = useState([]);  // ids the AI says are outstanding
   const [rejected, setRejected] = useState([]);          // files that could not be attached
+  const [failed, setFailed] = useState("");             // "" | "slow" | "down"
   const [atts, setAtts] = useState([]);       // pasted/uploaded evidence for the gate
   const fileRef = useRef(null);
   const bodyRef = useRef(null);
@@ -3361,11 +3400,7 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
   };
 
   useEffect(() => { if (bodyRef.current) bodyRef.current.scrollTop = bodyRef.current.scrollHeight; }, [msgs, busy, ready]);
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  useEscape(onClose);
   useEffect(() => {
     if (kicked.current) return;
     kicked.current = true;
@@ -3396,21 +3431,51 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
         setSplit(sp);
       } catch (e) { evRef.current = ""; }
       try {
-        const { reply, notes } = await askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
-          [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." }]);
+        const { reply, notes } = await withDeadline(
+          askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
+            [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." }]),
+          60000, "opening");
         const opener = stripToolLines(String(reply).replace(/PHASE_JSON[\s\S]*$/, "")).trim() + (notes.length ? "\n\n" + notes.map((n) => "🔎 " + n).join("\n") : "");
         setMsgs([{ role: "assistant", content: opener }]);
         logClientChat(me.id, d.companyId, "stage gate → " + move.to, [{ role: "assistant", content: opener }]);
       } catch (e) {
-        /* Pointing a sales user at a button they no longer have would be a
-           lie, and they are genuinely blocked while the AI is down. */
-        setMsgs([{ role: "assistant", content: me.role === "admin"
-          ? "Couldn't reach the AI. You can still set the phase with “admin override” below — it will be recorded as a correction."
-          : "Couldn't reach the AI, so the gate cannot run and this deal stays where it is. Try again in a moment, or ask an admin to set the phase." }]);
+        /* Say which of the two it was. "It is taking too long" and "it could
+           not be reached" call for different actions, and pointing a sales
+           user at a button they do not have would be a lie. */
+        const slow = /^TIMEOUT/.test(String((e && e.message) || ""));
+        setFailed(slow ? "slow" : "down");
+        setMsgs([{ role: "assistant", content:
+          (slow ? "The gate is taking longer than a minute to answer. "
+                : "I could not reach the AI, so the gate cannot run. ")
+          + (me.role === "admin"
+            ? "You can retry below, or set the phase with “admin override” — that is recorded as a correction, not a conversion."
+            : "This deal stays where it is. Retry below, or ask an admin to set the phase for you.") }]);
       }
       setBusy(false);
     })();
   }, []);
+
+  /* A failed opener used to be terminal: the panel said the AI was
+     unreachable and offered nothing to do about it. */
+  const retryOpener = async () => {
+    setFailed(""); setBusy(true); setMsgs([]);
+    try {
+      const { reply, notes } = await withDeadline(
+        askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
+          [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." }]),
+        60000, "opening");
+      const opener = stripToolLines(String(reply).replace(/PHASE_JSON[\s\S]*$/, "")).trim()
+        + (notes.length ? "\n\n" + notes.map((n) => "🔎 " + n).join("\n") : "");
+      setMsgs([{ role: "assistant", content: opener }]);
+    } catch (e) {
+      const slow = /^TIMEOUT/.test(String((e && e.message) || ""));
+      setFailed(slow ? "slow" : "down");
+      setMsgs([{ role: "assistant", content: slow
+        ? "Still too slow to answer. The deal has not moved."
+        : "Still cannot reach the AI. The deal has not moved." }]);
+    }
+    setBusy(false);
+  };
 
   const send = async () => {
     const t = input.trim();
@@ -3425,9 +3490,11 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
     const next = [...msgs, { role: "user", content, display, atts: sentAtts }];
     setMsgs(next); setBusy(true);
     try {
-      const { reply, notes } = await askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
-        [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." },
-         ...next.map((m) => ({ role: m.role, content: m.content }))]);
+      const { reply, notes } = await withDeadline(
+        askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
+          [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." },
+           ...next.map((m) => ({ role: m.role, content: m.content }))]),
+        90000, "answer");
       const v = extractMarkedJSON(reply, "PHASE_JSON");
       const shown = (stripToolLines(String(reply).replace(/PHASE_JSON[\s\S]*$/, "")).trim() || "Good — that clears it.")
         + (notes.length ? "\n\n" + notes.map((n) => "🔎 " + n).join("\n") : "");
@@ -3450,9 +3517,12 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
         else setReady(null);
       }
     } catch (e) {
-      setMsgs([...next, { role: "assistant", content: me.role === "admin"
-        ? "Lost the AI mid-chat — try again, or use “admin override” below."
-        : "Lost the AI mid-chat — try again. The deal stays where it is until the gate is answered." }]);
+      const slow = /^TIMEOUT/.test(String((e && e.message) || ""));
+      setMsgs([...next, { role: "assistant", content:
+        (slow ? "That answer took over 90 seconds and I stopped waiting. " : "Lost the AI mid-chat. ")
+        + (me.role === "admin"
+          ? "Send it again, or use “admin override” below."
+          : "Send it again. The deal stays where it is until the gate is answered.") }]);
     }
     setBusy(false);
   };
@@ -3592,7 +3662,28 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
                 m.role === "user" ? "bg-blue-600 text-white rounded-br-md" : "bg-slate-100 text-slate-800 rounded-bl-md")}>{m.display || (typeof m.content === "string" ? m.content : "📎")}</div>
             </div>
           ))}
-          {busy && <p className="text-xs text-slate-400 flex items-center gap-1.5"><Loader2 size={12} className="animate-spin" /> reading the collateral…</p>}
+          {busy && (
+            <p className="text-xs text-slate-400 flex items-center gap-1.5">
+              <Loader2 size={12} className="animate-spin" />
+              {msgs.length ? "thinking about your answer…" : "reading this project's record and the collateral in Drive…"}
+            </p>
+          )}
+          {!busy && failed && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5">
+              <p className="text-xs font-semibold text-amber-900">
+                {failed === "slow" ? "The gate did not answer in time" : "The gate could not be reached"}
+              </p>
+              <p className="text-[11px] text-amber-800 mt-0.5">
+                Nothing has changed — <b>{comp.name}</b> is still {phaseLabel(phaseOfDeal(d))}.
+              </p>
+              <div className="flex items-center gap-2 mt-2">
+                <Btn size="sm" kind="primary" onClick={retryOpener} disabled={busy} className="" title="">
+                  <Loader2 size={12} className={cls(busy && "animate-spin")} /> Try again
+                </Btn>
+                <Btn size="sm" onClick={onClose} disabled={false} className="" title="">Close</Btn>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* The gate said no. The brief asks that the phase be retained and the
@@ -3992,6 +4083,42 @@ const realignSystem = (d, comp, taskLines, ev, contacts) => [
   "Emit ops ONLY for changes — untouched tasks need no op. An already-clean list gets an empty ops array.",
 ].join("\n");
 
+/* ─── WHICH PHASE ARE WE ASKING FOR ───────────────────────────────────────
+   A modal, not a dropdown. The dropdown this replaces was `absolute` inside
+   the Deal Room's `overflow-hidden` panel, so it was cropped out of existence
+   the moment it would reach past the panel's edge — silently, with nothing in
+   the console. A control that opens the whole phase flow cannot be the one
+   that disappears. This renders through a portal and cannot be clipped. */
+function PhasePicker({ deal: d, onPick, onClose }) {
+  const cur = phaseOfDeal(d);
+  useEscape(onClose);
+  return (
+    <div className="fixed inset-0 z-[60] bg-slate-900/50 flex items-center justify-center p-4" onClick={onClose}>
+      <div className="bg-white rounded-xl border border-slate-200 shadow-xl w-full max-w-md" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between px-5 py-3 border-b border-slate-200">
+          <h3 className="font-semibold text-slate-900">Move this project to…</h3>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-700 p-1"><X size={17} /></button>
+        </div>
+        <div className="p-3 space-y-1">
+          <p className="text-[11px] text-slate-500 px-2 pb-1">
+            Currently <b>{phaseLabel(cur)}</b>. The gate asks what earned the move and checks the record first, so you are not asked for anything already on file.
+          </p>
+          {PHASES.filter(([k]) => k !== cur && k !== "lost").map(([k, label, why]) => (
+            <button key={k} onClick={() => onPick(k)}
+              className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 border border-transparent hover:border-slate-200">
+              <span className="flex items-center gap-2">
+                <Chip color={phaseChip(k)} className="!py-0 !px-1.5 !text-[10px]">{label}</Chip>
+                {!isForward(cur, k) && k !== "won" && <span className="text-[10px] text-slate-400 uppercase tracking-wide">a step back</span>}
+              </span>
+              <span className="block text-[11px] text-slate-500 mt-0.5">{why}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ─── ADMIN PHASE CORRECTION ───────────────────────────────────────────────
    Setting a phase to what it should always have said. Distinct from the gate
    in every way that matters: no qualification, a mandatory justification, any
@@ -4004,12 +4131,20 @@ const realignSystem = (d, comp, taskLines, ev, contacts) => [
    keep it. Asking is the only honest way to tell them apart. */
 function PhaseCorrectionModal({ me, deal: d, comp, data, saveDeals, saveCompanies, onClose }) {
   const cur = phaseOfDeal(d);
+  /* The shared Modal has no Escape handler of its own, so without this the
+     key fell straight through to the Deal Room behind and closed THAT —
+     losing the half-written justification along with it. Registered on the
+     stack so only the topmost surface answers, and ignored while a write is
+     in flight so the modal cannot vanish mid-save. */
+  const busyRef = useRef(false);
+  useEscape(() => { if (!busyRef.current) onClose(); });
   const [to, setTo] = useState("");
   const [why, setWhy] = useState("");
   const [mode, setMode] = useState("");        // "never" | "moved"
   const [restore, setRestore] = useState("hot");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  busyRef.current = busy;
 
   const leavingTerminal = (cur === "won" || cur === "lost") && to && to !== "won" && to !== "lost";
   const back = to && !isForward(cur, to);
@@ -4145,11 +4280,7 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
     loadCommitments(comp.id).then((x) => a && setCommits(x)).catch(() => {});
     return () => { a = false; };
   }, [comp && comp.id]);
-  useEffect(() => {
-    const onKey = (e) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  useEscape(onClose);
   // NOTHING IS WRITTEN UNASKED. Opening a deal used to make the AI invent a
   // next step and three or four tasks from the record — which is where
   // "Research Tesla's current project needs" and its near-duplicates came
@@ -4827,15 +4958,36 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
 
         <div className="p-6 grid lg:grid-cols-[1fr,21rem] gap-5 items-start">
         <div className="space-y-5 min-w-0">
-          {moveTo && (
-          <PhaseMoveChat me={me} move={{ deal: d, to: moveTo }} data={data} deals={deals}
-            saveDeals={saveDeals} saveTasks={saveTasks} saveCompanies={saveCompanies}
-            onClose={() => setMoveTo(null)} />
-        )}
-        {correcting && (
-          <PhaseCorrectionModal me={me} deal={d} comp={comp} data={data}
-            saveDeals={saveDeals} saveCompanies={saveCompanies} onClose={() => setCorrecting(false)} />
-        )}
+          {/* ─── PORTALLED OUT OF THE DEAL ROOM, DELIBERATELY ─────────────
+              These three were rendered here, nested inside the Deal Room's
+              panel — which carries `overflow-hidden`, sits inside a
+              `fixed … overflow-y-auto` backdrop, and inside `<main class="…
+              fade">`, whose entrance animation sets a `transform`.
+
+              A `position: fixed` child escapes `overflow` only while NO
+              ancestor establishes a containing block, and an animated
+              `transform` establishes one. For as long as that holds, the
+              gate's backdrop still paints over the viewport while its white
+              panel is positioned and clipped against `<main>` instead — a
+              dimmed screen with no modal on it and nothing in the console,
+              which is precisely the reported fault. The `absolute` dropdown
+              that used to live here needed no such help: `overflow-hidden`
+              clips it outright.
+
+              A portal to document.body takes all of them out of that
+              ancestry, so no future `transform`, `filter`, `contain` or
+              `overflow` anywhere in the Deal Room can hide them again. */}
+          {pickPhase && createPortal(
+            <PhasePicker deal={d} onPick={(k) => { setPickPhase(false); setMoveTo(k); }}
+              onClose={() => setPickPhase(false)} />, document.body)}
+          {moveTo && createPortal(
+            <PhaseMoveChat me={me} move={{ deal: d, to: moveTo }} data={data} deals={deals}
+              saveDeals={saveDeals} saveTasks={saveTasks} saveCompanies={saveCompanies}
+              onClose={() => setMoveTo(null)} />, document.body)}
+          {correcting && createPortal(
+            <PhaseCorrectionModal me={me} deal={d} comp={comp} data={data}
+              saveDeals={saveDeals} saveCompanies={saveCompanies} onClose={() => setCorrecting(false)} />,
+            document.body)}
         {/* 0 · WHAT THIS PROJECT IS — the deal's own background, in the
               salesperson's words. Every deal-level prompt reads it, so a
               company with three projects stops getting answers about the
@@ -4854,27 +5006,10 @@ function DealRoom({ me, data, deal: dealId, onClose, saveDeals, saveTasks, saveC
                   mis-filing, is why most deals have never moved. */}
               {!d.lost && (
                 <div className="relative">
-                  <button onClick={() => setPickPhase((v) => !v)}
+                  <button onClick={() => setPickPhase(true)}
                     className="text-xs text-blue-600 hover:underline flex items-center gap-1">
                     <ArrowRight size={11} /> change phase
                   </button>
-                  {pickPhase && (
-                    <div className="absolute right-0 top-6 z-30 w-60 bg-white border border-slate-200 rounded-lg shadow-lg p-1.5">
-                      <p className="text-[10px] uppercase tracking-wide text-slate-400 px-2 pt-1 pb-1.5">Request a move to</p>
-                      {PHASES.filter(([k]) => k !== phaseOfDeal(d) && k !== "lost").map(([k, label, why]) => (
-                        <button key={k} title={why} onClick={() => { setPickPhase(false); setMoveTo(k); }}
-                          className="w-full text-left px-2 py-1.5 rounded hover:bg-slate-50 flex items-center gap-2">
-                          <Chip color={phaseChip(k)} className="!py-0 !px-1.5 !text-[10px]">{label}</Chip>
-                          {!isForward(phaseOfDeal(d), k) && k !== "won" && (
-                            <span className="text-[10px] text-slate-400">back</span>
-                          )}
-                        </button>
-                      ))}
-                      <p className="text-[10px] text-slate-400 px-2 pt-1.5 pb-1 leading-snug border-t border-slate-100 mt-1">
-                        The gate asks what earned the move and checks the record first.
-                      </p>
-                    </div>
-                  )}
                 </div>
               )}
               {me.role === "admin" && (
