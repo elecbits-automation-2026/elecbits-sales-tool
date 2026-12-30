@@ -3175,7 +3175,7 @@ function CompanyDealsTab({ me, company: c, data, saveDeals, saveTasks, onNew }) 
 /* ── PHASE MOVE CHAT — the big box on every stage change. It digs into the
    sales collateral folder in Drive and asks the right questions for this
    type of client before the card moves. ─────────────────────────────────── */
-const phaseMoveSystem = (d, comp, to, ev, split = null) => [
+const phaseMoveSystem = (d, comp, to, ev, split = null, contacts = null) => [
   "You are the STAGE-CHANGE GATE on the Elecbits Sales OS pipeline. A salesperson wants to move a deal to " + to.toUpperCase() + ". Run it like a mature sales manager, not a suggestion machine:",
   "1. OPEN BY ASKING, never by recommending. One or two sharp questions at a time, grounded in what the move means and what the record already shows.",
   /* The criteria come from src/lib/phases.ts, which is also what the red
@@ -3190,10 +3190,21 @@ const phaseMoveSystem = (d, comp, to, ev, split = null) => [
       + split.met.map((c) => "  · " + c.need).join("\n")
     : "",
   "2. While they answer, quietly use the sales COLLATERAL in Drive — search 'collateral', browse the sales folders — to understand what Elecbits has for THIS type of client (industry, size, what they do). Do NOT list or dump files unprompted.",
+  "   Drive and the client's folder are shared by ALL of this client's projects. Anything you find there that belongs to a different project is NOT this project's history: do not attribute it here, and never ask the salesperson which project they meant — the project is named above.",
   "3. Only AFTER their answers give you the real picture: recommend, in a line or two, what to do next and which collateral fits — by file name. The recommendation follows the evidence, never precedes it.",
   "CLIENT: " + comp.name + (comp.industry ? " · " + comp.industry : "") + (comp.orgSize ? " · size " + comp.orgSize : "") + (comp.whatTheyDo ? " — " + comp.whatTheyDo : ""),
-  "DEAL: " + d.did + " · currently " + (d.temperature || "cold") + " · ₹" + (d.value || 0),
-  ev ? "WHAT IS ALREADY ON THE RECORD (newest first) — use it, never ask for what is written here:\n" + ev : "",
+  /* dealIdentity is what every other deal-level prompt here uses, and the
+     gate was the one that did not. It names the project, quotes its own
+     background, names its contact, and ends by saying the client may have
+     other projects and that the answer must be about this one only.
+
+     Without it the gate knew the deal CODE and nothing about the project, so
+     on a client with two dozen live projects it had to guess which one it was
+     looking at — and asked the salesperson to tell it apart from a project
+     they had not mentioned. */
+  dealIdentity(d, comp, contacts),
+  "CURRENT PHASE: " + (d.temperature || "cold") + " · value ₹" + (d.value || 0),
+  ev ? "WHAT IS ALREADY ON THE RECORD FOR THIS PROJECT (newest first) — use it, never ask for what is written here:\n" + ev : "",
   "Keep it tight. Sharp and specific beats thorough: reference real names, dates and files from the record.",
   /* The model reports which criteria it believes are now cleared, BY ID. The
      client re-checks that list against the criteria array before the gate
@@ -3418,7 +3429,7 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
         evRef.current = [
           dealEvidence(d, comp, data.tasks || [], tch, cms, data.deals),
           rfqL && rfqL.link && (rfqL.link.response || {}).need ? "RFQ input from the client: " + rfqL.link.response.need : "",
-          research ? "Research: " + research.about : "",
+          research ? "BACKGROUND ON THE CLIENT AS A WHOLE (not this project's history — the client has other projects): " + research.about : "",
         ].filter(Boolean).join("\n");
         /* The mechanical half of "don't ask what we already know". Same loads
            the gate was already doing — no extra fetch. */
@@ -3432,7 +3443,7 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
       } catch (e) { evRef.current = ""; }
       try {
         const { reply, notes } = await withDeadline(
-          askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
+          askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current, data.contacts),
             [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." }]),
           60000, "opening");
         const opener = stripToolLines(String(reply).replace(/PHASE_JSON[\s\S]*$/, "")).trim() + (notes.length ? "\n\n" + notes.map((n) => "🔎 " + n).join("\n") : "");
@@ -3461,7 +3472,7 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
     setFailed(""); setBusy(true); setMsgs([]);
     try {
       const { reply, notes } = await withDeadline(
-        askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
+        askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current, data.contacts),
           [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." }]),
         60000, "opening");
       const opener = stripToolLines(String(reply).replace(/PHASE_JSON[\s\S]*$/, "")).trim()
@@ -3491,7 +3502,7 @@ function PhaseMoveChat({ me, move, data, deals, saveDeals, saveTasks, saveCompan
     setMsgs(next); setBusy(true);
     try {
       const { reply, notes } = await withDeadline(
-        askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current),
+        askWithDrive(phaseMoveSystem(d, comp, move.to, evRef.current, splitRef.current, data.contacts),
           [{ role: "user", content: "I want to move this deal to " + move.to + ". Start the gate." },
            ...next.map((m) => ({ role: m.role, content: m.content }))]),
         90000, "answer");
